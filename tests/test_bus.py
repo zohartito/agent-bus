@@ -467,9 +467,10 @@ class McpTests(unittest.TestCase):
             self.assertEqual(replies[1]["result"]["protocolVersion"], "2025-06-18")
             self.assertEqual(replies[1]["result"]["serverInfo"]["name"], "agent-bus")
             names = [t["name"] for t in replies[2]["result"]["tools"]]
-            self.assertEqual(names, ["bus_send", "bus_recv", "bus_done",
+            self.assertEqual(names, ["bus_send", "bus_ask", "bus_recv", "bus_done",
                                      "bus_status", "bus_channels",
-                                     "bus_register_wake", "bus_wake", "bus_verify_refs"])
+                                     "bus_register_wake", "bus_wake", "bus_verify_refs",
+                                     "bus_think", "bus_stream"])
             sent = json.loads(replies[3]["result"]["content"][0]["text"])
             self.assertEqual(sent["seq"], 1)
             self.assertFalse(replies[3]["result"]["isError"])
