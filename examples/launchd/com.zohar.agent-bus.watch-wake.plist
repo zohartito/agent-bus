@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.zohar.agent-bus.watch-wake</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/zohartito/.pyenv/versions/3.11.7/bin/python3</string>
+    <string>/Users/zohartito/projects/agent-bus/bus.py</string>
+    <string>watch-wake</string>
+    <string>--root</string>
+    <string>/Users/zohartito/.agent-bus</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- wake commands call codex and claude: launchd's default PATH has neither -->
+    <key>PATH</key>
+    <string>/Users/zohartito/.npm-global/bin:/Users/zohartito/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/zohartito/.agent-bus/watch-wake.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/zohartito/.agent-bus/watch-wake.err</string>
+</dict>
+</plist>
