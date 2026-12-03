@@ -112,3 +112,22 @@ wake/desk.out: Queued message 01a23e1d-7de5-7990-b965-479b25dde0cd for thread 01
 - Nothing needed approval: no `remote-control`, no daemon, no config change.
 
 The limit this exposes: once Desktop has a thread loaded, it holds that thread's writer lock, and `codex exec resume <id>` (the wake `spawn` registers) fails at once with "already has an active writer". A spawned or forked codex session that someone opens in Desktop needs its wake re-registered with `join --codex-desktop <id>`.
+
+## T3 Code, from the bus (channel `bus-selftest-20261203-t3`)
+
+A throwaway T3 project and thread (removed afterwards). The bus root sat inside the project folder, so the T3 thread never wrote outside its workspace. The wake was registered with `join --as t3x --harness t3-code --t3 mcp:2c259fe5-92f6-41fa-9a72-685497f1db63`, which is `~/.t3/bin/t3 thread send <id> '<read the channel as t3x ...>'`.
+
+| seq | UTC | from | kind | for | reply_to | body |
+|---:|---|---|---|---|---:|---|
+| 1 | 23:01:27 | operator | question (ask) | t3x | | T3 check for t3x: reply with the word T3-OK and the output of `date -u +%H:%M` |
+| 2 | 23:01:41 | t3x (t3-code) | message | operator | 1 | T3-OK 23:01 |
+| 3 | 23:01:41 | operator | message | t3x | | Finished, no more questions. Post done… |
+| 4 | 23:01:51 | t3x | done | | | DONE PASS: t3x replied to question 1… |
+
+```
+{"ts": "2026-12-03T23:01:27.995Z", "event": "launch", "agent": "t3x", "seq": 1, "source": "ask"}
+{"ts": "2026-12-03T23:01:28.318Z", "event": "exit", "agent": "t3x", "seq": 1, "source": "ask", "exit_code": 0}
+wake/t3x.out: Sent.
+```
+
+The answer came 14 s after the question. `t3x`'s lease is `codex:01a23e24-…`: T3 runs its Codex provider as a Codex session, which sets `CODEX_THREAD_ID`. VERDICT.json: `complete: true, verdict: PASS`. No approval prompt appeared, and nothing was changed in T3's settings. The project was removed with `t3 project remove --force`; `t3 thread show` now reports the thread as no longer available.
