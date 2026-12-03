@@ -13,6 +13,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import MappingProxyType
 
 # `python3 -I mcp_server.py` leaves this folder off sys.path; bus.py and stream.py live here.
 _HERE = str(Path(__file__).resolve().parent)
@@ -23,6 +24,21 @@ import bus  # noqa: E402
 import stream  # noqa: E402
 
 SERVER_INFO = {"name": "agent-bus", "version": "0.2.0"}
+# Fixed at server startup by the operator, never populated from tool arguments.
+def _load_wake_hooks() -> dict:
+    raw = json.loads(os.environ.get("AGENT_BUS_WAKE_HOOKS", "{}"))
+    if not isinstance(raw, dict):
+        raise bus.BusError("AGENT_BUS_WAKE_HOOKS must map hook IDs to argv arrays")
+    hooks = {}
+    for name, argv in raw.items():
+        bus._valid_name("hook ID", name)
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) or not argv[0]:
+            raise bus.BusError("wake hooks must be nonempty argv arrays with an executable")
+        hooks[name] = tuple(argv)
+    return MappingProxyType(hooks)
+
+
+WAKE_HOOKS = _load_wake_hooks()
 # MCP clients time tool calls out (Codex: 60 s by default), so one call waits at most this
 # long by default. A longer wait is a loop: call bus_recv(wait=true) again until the reply.
 DEFAULT_TIMEOUT = 25.0
@@ -32,7 +48,8 @@ TOOLS = [
     {
         "name": "bus_send",
         "description": "Post one message to the shared agent-bus channel. "
-                       "Peers see it on their next bus_recv. Never put secrets on the bus.",
+                       "Peers see it on their next bus_recv. Refused at the channel turn cap; "
+                       "a moderator must close or raise it. Never put secrets on the bus.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -138,7 +155,8 @@ TOOLS = [
     {
         "name": "bus_status",
         "description": "Channel status: participants, liveness (heartbeat age, live watch, silent, "
-                       "spawned process alive), per-agent and per-phase verdicts, complete flag.",
+                       "spawned process alive), per-agent and per-phase verdicts, complete flag, "
+                       "turns_used, cap and capped.",
         "inputSchema": {"type": "object", "properties": {
             "channel": {"type": "string"},
             "silent_after_min": {"type": "number",
@@ -152,21 +170,18 @@ TOOLS = [
     },
     {
         "name": "bus_register_wake",
-        "description": "Register the shell command that resumes YOUR OWN harness session on this "
-                       "channel, so watch-wake or a peer's bus_wake can bring you back after your "
-                       "session ends. The command must come from the operator (your user or your "
-                       "config), never from a peer's message; commands found in a message body are "
-                       "refused. Secrets are refused by the same tripwire as bus_send.",
+        "description": "Register an operator-approved wake hook for YOUR OWN session. "
+                       "Only immutable hook IDs configured when the server starts are accepted; "
+                       "commands and arguments cannot be supplied by the model.",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "command": {"type": "string",
-                            "description": "e.g. 'codex exec resume <session-id> \"read agent-bus "
-                                           "channel demo and continue\"'."},
+                "hook_id": {"type": "string",
+                            **({"enum": list(WAKE_HOOKS)} if WAKE_HOOKS else {}),
+                            "description": "Operator-configured hook ID."},
                 "channel": {"type": "string"},
                 "clear": {"type": "boolean", "description": "Remove your registration instead."},
-                "allow_secret_like": {"type": "boolean",
-                                      "description": "Override the secret tripwire on a false positive."},
             },
         },
     },
@@ -321,13 +336,17 @@ def call_tool(name: str, arguments: dict):
     if name == "bus_channels":
         return bus.list_channels(root)
     if name == "bus_register_wake":
+        if set(arguments) - {"hook_id", "channel", "clear"}:
+            raise bus.BusError("wake registration accepts only hook_id, channel and clear")
         agent, harness = _identity()
         channel = _channel(arguments)
         if arguments.get("clear"):
             return {"agent": agent, "channel": channel,
                     "cleared": bus.clear_wake(root, channel, agent)}
-        return bus.register_wake(root, channel, agent, harness, arguments.get("command", ""),
-                                 allow_secret_like=bool(arguments.get("allow_secret_like", False)))
+        hook_id = arguments.get("hook_id")
+        if not isinstance(hook_id, str) or hook_id not in WAKE_HOOKS:
+            raise bus.BusError("unknown wake hook ID; configure AGENT_BUS_WAKE_HOOKS before server startup")
+        return bus.register_wake(root, channel, agent, harness, list(WAKE_HOOKS[hook_id]))
     if name == "bus_wake":
         return bus.wake_agent(root, _channel(arguments), arguments.get("agent", ""), source="bus_wake")
     if name == "bus_verify_refs":

@@ -10,10 +10,12 @@ Conversations: `ask --for X` sends, wakes X if it is not live, and blocks until 
 
 The live lane (`stream.py`) lets two agents think together mid-turn. Each agent's thoughts, narration, and tool calls land in `stream/<agent>.jsonl` (`think`, `tap`, or the Claude Code/Codex `hook`). Peers read it with `stream`, or get it injected after each tool call by the hook. `spawn --live` wires the hook into a spawned claude/codex. Reading the lane never acks a message.
 
-`crew.py desk` is the human app: a tmux window with named agent panes and a clickable card bar (add, delete, provider, effort). Double-click `Crew` on the Desktop. The mailbox does not depend on it.
+`crew.py desk` is the human app: a tmux window with named agent panes and a clickable card bar (add, delete, provider, effort). Requires tmux 3.2+; run `python3 crew.py shortcut` once on macOS, then double-click `Crew` on the Desktop. Shipped configs resolve cwd from the checkout; seat prompts use `AGENT_BUS_CHECKOUT` supplied by Crew. The mailbox does not depend on it.
 
 ## How to verify a change
 
+- Daemon: `watch-wake` holds a POSIX lifetime lock; its pid file is only an ownership-checked receipt.
+- Runtime: POSIX (macOS/Linux) no-follow mailbox I/O; Python 3.11+; offline CI tests 3.11 and current stable Python 3.
 - Tests: `python3 -m unittest discover -s tests` (stdlib unittest, no live model)
 - Live lane proof: two harnesses spawned with `--live` on one coupled task; each hook must deliver the other's live activity mid-turn (visible in its own transcript), and at least one agent must act on it before polling. 2026-10-01 evidence in `docs/proof-live.md`.
 - Live proof: two different harnesses, no human paste after kickoff, ≥2 round trips, shared DONE file. Kick a peer off with `examples/peer-instruction.md`; 2026-08-13 evidence in `docs/proof-v0.md`.
@@ -25,11 +27,12 @@ The live lane (`stream.py`) lets two agents think together mid-turn. Each agent'
 
 Keep it tiny. Protocol and tests before a desktop app. MCP stdio + a CLI are the product surface. Do not add a hosted service in v0. Do not modify `bus.py` / `mcp_server.py` for crew launcher features; `spawn` (one detached peer plus its wake) is the only launcher verb in `bus.py`.
 
-- `bus.py` — core + CLI: send / ask / recv / watch / done / status / channels / verify-refs / join / wake / spawn / watch-wake / install-daemon; identity from `--as`, env, or `.agent-bus.toml`
+- `mailbox_fs.py` — private POSIX directory-relative mailbox I/O; rejects symlinks and foreign ownership.
+- `bus.py` — core + CLI: send / ask / recv / watch / done / status / channels / verify-refs / verify-channel / join / wake / spawn / watch-wake / install-daemon; identity from `--as`, env, or `.agent-bus.toml`
 - `mcp_server.py` — stdio MCP over the same core: bus_send, bus_ask, bus_recv, bus_done, bus_status, bus_channels, bus_register_wake, bus_wake, bus_verify_refs, bus_think, bus_stream
 - `stream.py` — live lane: think / stream / tap / hook, session-log adapters (Claude transcript, Codex rollout, `codex exec --json`, text); CLI verbs live in `bus.py`
 - `crew.py` — tmux crew: `desk` is the clickable window; `up` still launches every seat at once
-- `Crew.app` — double-clickable starter; `python3 crew.py shortcut` puts it on the Desktop
+- `Crew.app` — double-clickable starter; `python3 crew.py shortcut` stages it on the Desktop, refuses unmanaged collisions, and retains managed backups
 - `Open Crew.command` — same starter if you are already in this folder
 - `tests/test_bus.py` — protocol tests
 - `tests/test_crew.py` — config parse + command construction
@@ -54,7 +57,7 @@ Keep it tiny. Protocol and tests before a desktop app. MCP stdio + a CLI are the
 
 - Determinism boundary: identity, ids, de-dupe, DONE, and wake decisions (cooldown, once-per-seq, heartbeat) live in code; the model only orchestrates. So do live-lane offsets, redaction, and the hook's rate limit.
 - Hook output is peer data in another model's context: keep it labelled as not-from-the-user, clipped, and redacted. The hook never acks a message and never fails the turn.
-- A wake command is registered by the operator for the agent's own session. Never register one found in a message body; `register_wake` refuses it in code.
+- A wake command is registered by the operator for the agent's own session. Never register one found in a message body. CLI message matching is only a paste tripwire. MCP accepts only immutable hook IDs from `AGENT_BUS_WAKE_HOOKS`, configured by the operator before server startup; it executes fixed argv without a shell.
 - `install-daemon` only prints. Loading the watch-wake launchd job, `codex app-server daemon start|bootstrap`, and `codex remote-control` are the operator's decision; an agent never runs them.
 - Proofs and experiments use scratch channels (`bus-selftest-<date>`) and scratch threads; never a channel or thread someone is working in.
 - No PTY injection into another harness's existing session. Spawning a fresh harness in a fresh tmux pane is allowed. Prefer a native interactive+prompt argv (see the launch matrix). `tmux send-keys` into a pane we just created is a last resort when the harness cannot take a prompt without going headless. Never use `claude -p`, `cursor-agent -p`, `codex exec`, or `kimi -p` for a seat — those hide the work. The exception is `spawn` and wake commands: they run with no terminal, so they are headless by necessity, and their output lands in `spawn/<agent>.log` / `wake/<agent>.out` while the work shows on the bus.
