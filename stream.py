@@ -58,7 +58,23 @@ def _stream_dir(ch: Path) -> Path:
 # A whole private-key block, to its END line (or to the end of the text if clipped).
 PEM_BLOCK_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
                           re.S)
+PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+PEM_END_RE = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 ISO_TS_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z")
+
+
+def _redact_pem_chunk(text: str, open_block: bool) -> tuple[str, bool]:
+    """Redact key blocks in one synced chunk of a text log. A block can start in one
+    sync and end in a later one: `open_block` says the last chunk ended inside one, so
+    everything up to its END line is key material. Returns (text, still inside a block)."""
+    if open_block:
+        end = PEM_END_RE.search(text)
+        if end is None:
+            return "", True  # all of it is key material; the block is still open
+        text = text[end.end():]
+    begins = list(PEM_BEGIN_RE.finditer(text))
+    still_open = bool(begins) and PEM_END_RE.search(text, begins[-1].end()) is None
+    return PEM_BLOCK_RE.sub("[redacted private key block]", text), still_open
 
 
 def _redact(text: str) -> str:
@@ -312,6 +328,7 @@ def sync_log(root: Path, channel: str, agent: str, harness: str, path: str | Pat
     path = Path(path).expanduser().resolve()
     with _lane(ch, agent) as meta:
         sources = meta.setdefault("sources", {})
+        pem_open = meta.setdefault("pem_open", {})  # text logs that ended inside a key block
         size = path.stat().st_size
         first = str(path) not in sources
         if first:
@@ -320,6 +337,7 @@ def sync_log(root: Path, channel: str, agent: str, harness: str, path: str | Pat
             start = int(sources[str(path)])
             if start > size:  # truncated or replaced: start over
                 start = 0
+                pem_open.pop(str(path), None)
         with path.open("rb") as fh:
             fh.seek(start)
             data = fh.read(size - start)
@@ -330,8 +348,12 @@ def sync_log(root: Path, channel: str, agent: str, harness: str, path: str | Pat
         if first and start > 0:  # began mid-file: drop the partial first line
             chunk = chunk[chunk.find(b"\n") + 1:]
         text = chunk.decode("utf-8", "replace")
-        if fmt == "text":  # a key block spans lines here; JSON logs keep it inside one string
-            text = PEM_BLOCK_RE.sub("[redacted private key block]", text)
+        if fmt == "text":  # a key block spans lines (and syncs) here; JSON keeps it in one string
+            text, still_open = _redact_pem_chunk(text, bool(pem_open.get(str(path))))
+            if still_open:
+                pem_open[str(path)] = True
+            else:
+                pem_open.pop(str(path), None)
         events = []
         for raw in text.splitlines():
             events.extend(parse_line(raw, fmt))

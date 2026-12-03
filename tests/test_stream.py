@@ -268,6 +268,24 @@ class SyncTests(LaneCase):
         lanes = "".join(p.read_text() for p in (self.root / "ch" / "stream").glob("*.jsonl"))
         self.assertNotIn("MIIEvQ", lanes)
 
+    def test_a_key_block_split_across_syncs_stays_redacted(self):
+        # The BEGIN line lands in one sync, the key body and END line in the next ones.
+        plain = self.write("t.log", "before", "-----BEGIN PRIVATE KEY-----")
+        got = stream.sync_log(self.root, "ch", "beta", "x", plain, fmt="text", replay=True)
+        self.assertEqual([e["text"] for e in got], ["before", "[redacted private key block]"])
+        self.write("t.log", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", mode="a")
+        self.assertEqual(stream.sync_log(self.root, "ch", "beta", "x", plain, fmt="text"), [])
+        self.write("t.log", "c2Vjb25kIGxpbmUgb2Yga2V5", "-----END PRIVATE KEY-----", "after",
+                   mode="a")
+        got = stream.sync_log(self.root, "ch", "beta", "x", plain, fmt="text")
+        self.assertEqual([e["text"] for e in got], ["after"])
+        lanes = (self.root / "ch" / "stream" / "beta.jsonl").read_text()
+        self.assertNotIn("MIIEvQ", lanes)
+        self.assertNotIn("c2Vjb25k", lanes)
+        self.write("t.log", "later line", mode="a")  # the block closed: text flows again
+        got = stream.sync_log(self.root, "ch", "beta", "x", plain, fmt="text")
+        self.assertEqual([e["text"] for e in got], ["later line"])
+
     def test_only_iso_timestamps_come_from_a_log(self):
         rec = json.loads(claude_line({"type": "text", "text": "hi"}))
         rec["timestamp"] = "ghp_" + "a" * 30
