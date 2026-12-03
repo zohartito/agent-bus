@@ -69,8 +69,9 @@ DEFAULT_HARNESS = {"codex": "codex-cli", "claude": "claude-code"}
 # (model, and whether it may run tools unattended): name -> values it takes.
 RESUME_FLAGS = {
     "codex": {"-m": 1, "--model": 1, "-c": 1, "--config": 1, "--enable": 1, "--disable": 1,
-              "--dangerously-bypass-approvals-and-sandbox": 0, "--skip-git-repo-check": 0},
-    "claude": {"--model": 1, "--effort": 1, "--permission-mode": 1,
+              "--dangerously-bypass-approvals-and-sandbox": 0, "--skip-git-repo-check": 0,
+              "--dangerously-bypass-hook-trust": 0},
+    "claude": {"--model": 1, "--effort": 1, "--permission-mode": 1, "--settings": 1,
                "--dangerously-skip-permissions": 0},
 }
 
@@ -521,8 +522,11 @@ def _post_phase(root: Path, channel: str, agent: str, harness: str, phase: str,
 def _liveness(ch: Path, agent: str, last_ts: str | None, silent_after: float) -> dict:
     heartbeat = _heartbeat_age(ch, agent)
     holder = watch_holder(ch, agent)
-    ages = [age for age in (heartbeat, _age_of(last_ts)) if age is not None]
+    lane = ch / "stream" / f"{agent}.jsonl"  # its live lane: thinking or working right now
+    live = time.time() - lane.stat().st_mtime if lane.exists() else None
+    ages = [age for age in (heartbeat, _age_of(last_ts), live) if age is not None]
     out = {"heartbeat_age_s": None if heartbeat is None else round(heartbeat, 1),
+           "live_age_s": None if live is None else round(live, 1),
            "watching": holder is not None,
            "watch_pid": holder.get("pid") if holder else None,
            "silent": holder is None and (not ages or min(ages) > silent_after)}
@@ -585,6 +589,8 @@ def status(root: Path, channel: str, silent_after: float = DEFAULT_SILENT) -> di
     for sub in ("watchers", "spawn"):
         if (ch / sub).is_dir():
             seen |= {p.stem for p in (ch / sub).glob("*.json")}
+    if (ch / "stream").is_dir():  # live but silent on the message channel
+        seen |= {p.stem for p in (ch / "stream").glob("*.jsonl")}
     readers = [dict(agent=name, **_liveness(ch, name, None, silent_after))
                for name in sorted(seen - set(agents))]
     notify_dir = ch / "notify"
@@ -1013,9 +1019,10 @@ def _await_session_id(log: Path, offset: int, proc: subprocess.Popen,
 def spawn(root: Path, channel: str, agent: str, harness: str | None, argv: list[str],
           cwd: str | None = None, id_timeout: float = 30.0, wake_command: str | None = None,
           wake_prompt: str | None = None, register: bool = True,
-          allow_secret_like: bool = False) -> dict:
+          allow_secret_like: bool = False, live: bool = False) -> dict:
     """Start a peer harness in its own session (it outlives this shell), learn its
-    session id, and register the matching resume command as its wake."""
+    session id, and register the matching resume command as its wake. With `live`,
+    a claude or codex peer also gets the agent-bus hook (see live_flags)."""
     agent = _valid_name("agent", agent)
     if not argv:
         raise BusError("spawn needs the harness command after --")
@@ -1027,6 +1034,17 @@ def spawn(root: Path, channel: str, agent: str, harness: str | None, argv: list[
             raise BusError(f"spawn command looks like it contains a secret ({hit}); put "
                            "credentials in the harness's own config. False positive: "
                            "--allow-secret-like.")
+    if live:
+        if kind == "claude" and any(a == "--settings" or a.startswith("--settings=") for a in argv):
+            raise BusError("--live passes its own --settings and claude keeps only the last one; "
+                           "put your settings in ~/.claude/settings.json or add the hook to them "
+                           "(examples/hooks/claude-settings.json) and drop --live")
+        if kind is None:
+            raise BusError("--live needs a claude or codex command; another harness can call "
+                           "`bus.py think` and `bus.py stream` itself")
+        # Codex reads hook config from `-c` given after `exec`, not before it (verified 0.159.3).
+        at = 2 if kind == "codex" and argv[1:2] in (["exec"], ["e"]) else 1
+        argv = [*argv[:at], *live_flags(kind), *argv[at:]]
     ch = _channel_dir(root, channel, create=True)
     spawn_dir = ch / "spawn"
     spawn_dir.mkdir(exist_ok=True)
@@ -1102,6 +1120,23 @@ def _spawn_locked(root: Path, ch: Path, channel: str, agent: str, harness: str,
                 running=exit_code is None, exit_code=exit_code)
 
 
+def live_flags(kind: str) -> list[str]:
+    """Flags that give a claude or codex session the agent-bus hook on PostToolUse and
+    Stop: it mirrors the session into the agent's live lane and hands the model its
+    peers' new activity mid-turn. Codex skips untrusted hooks, so its flags include
+    --dangerously-bypass-hook-trust, which waives the review for every hook that
+    session loads, not just this one."""
+    command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} hook"
+    if kind == "claude":
+        handler = [{"type": "command", "command": command, "timeout": 10}]
+        return ["--settings", json.dumps({"hooks": {
+            "PostToolUse": [{"matcher": "*", "hooks": handler}], "Stop": [{"hooks": handler}]}})]
+    # JSON string escapes are TOML's, except surrogate pairs: keep non-ASCII literal.
+    handler = f'[{{type="command", command={json.dumps(command, ensure_ascii=False)}, timeout=10}}]'
+    return ["-c", f'hooks.PostToolUse=[{{matcher="", hooks={handler}}}]',
+            "-c", f"hooks.Stop=[{{hooks={handler}}}]", "--dangerously-bypass-hook-trust"]
+
+
 def _identity(args: argparse.Namespace, cfg: dict,
               need_harness: bool = True) -> tuple[str, str | None]:
     agent = args.agent or os.environ.get("AGENT_BUS_AGENT") or cfg.get("agent")
@@ -1115,11 +1150,29 @@ def _identity(args: argparse.Namespace, cfg: dict,
     return agent, harness
 
 
+def _follow(stream, root: Path, args: argparse.Namespace) -> int:
+    """stream --follow: print every lane's new events as they land, for a person."""
+    d = stream._stream_dir(_channel_dir(root, args.channel, create=True))
+    skip = set() if args.include_own or not args.agent else {args.agent}
+    only = set(args.sources) if args.sources else None
+    cursors = {} if args.all else {p.stem: p.stat().st_size for p in d.glob("*.jsonl")}
+    try:
+        while True:
+            events, cursors = stream._read_lanes(d, cursors, skip, only)
+            for ev in events:
+                print(json.dumps(ev) if args.json else stream.render(ev), flush=True)
+            time.sleep(stream.TAP_POLL)
+    except KeyboardInterrupt:
+        return 0
+
+
 def _exit_on_signal(signum, _frame):
     sys.exit(128 + signum)  # unwinds recv's finally, which drops the watch lock
 
 
 def main(argv: list[str] | None = None) -> int:
+    import stream  # the live lane; imports this module back, so not at the top
+
     parser = argparse.ArgumentParser(
         prog="bus", description="agent-bus: a local mailbox two live coding-agent sessions poll")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1218,9 +1271,50 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--wake-prompt", help="prompt of the derived resume "
                                          "(default: read agent-bus channel <channel> and continue)")
     p.add_argument("--no-wake", action="store_true", help="register no wake")
+    p.add_argument("--live", action="store_true",
+                   help="claude/codex: add the agent-bus hook, so its live lane fills as it works "
+                        "and it sees its peers' thoughts mid-turn (codex: bypasses hook trust)")
     p.add_argument("--allow-secret-like", action="store_true",
                    help="override the secret tripwire for a false positive")
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="-- then the harness command")
+
+    p = sub.add_parser("think", parents=[common],
+                       help="post a thought to your live lane (not a message: no ack, no turn)")
+    p.add_argument("--body", required=True, help="the thought; '-' reads stdin")
+
+    p = sub.add_parser("stream", parents=[common],
+                       help="peers' live thoughts, narration and tool calls since you last looked")
+    p.add_argument("--from", dest="sources", action="append", metavar="AGENT",
+                   help="only this peer (repeatable)")
+    p.add_argument("--peek", action="store_true", help="read without moving your stream cursor")
+    p.add_argument("--include-own", action="store_true", help="also show your own lane")
+    p.add_argument("--limit", type=int, help="newest N events only")
+    p.add_argument("--follow", action="store_true",
+                   help="keep printing new events, for a person watching (no cursor, no identity "
+                        "needed); starts at the end unless --all")
+    p.add_argument("--all", action="store_true", help="with --follow: replay every lane first")
+    p.add_argument("--json", action="store_true", help="print the events as JSON")
+
+    p = sub.add_parser("tap", parents=[common],
+                       help="mirror a harness session log into your live lane until stopped")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--file", help="the log to follow")
+    g.add_argument("--session", metavar="KIND:ID",
+                   help="claude:<id>, codex:<id>, claude:latest or codex:latest (newest in cwd)")
+    p.add_argument("--format", choices=("auto", "text"), default="auto",
+                   help="auto reads Claude/Codex JSON lines; text makes each line narration")
+    p.add_argument("--pid", type=int, help="stop after this process exits")
+    p.add_argument("--once", action="store_true", help="publish what is there now, then exit")
+    p.add_argument("--replay", action="store_true",
+                   help="publish the whole log, not just its last events")
+    p.add_argument("--wait", type=float, default=60.0,
+                   help="seconds to wait for the log to appear (default %(default)s)")
+
+    p = sub.add_parser("hook", help="harness hook (Claude Code, Codex PostToolUse/Stop): mirror "
+                                    "your transcript, get peers' live activity mid-turn")
+    p.add_argument("--every", type=float, default=stream.HOOK_EVERY,
+                   help="seconds between two digests of live events; new messages show at "
+                        "once (default %(default)s)")
 
     p = sub.add_parser("watch-wake", parents=[common],
                        help="daemon, one per machine: wake agents that are behind and not polling")
@@ -1239,6 +1333,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--forced", action="store_true")
 
     args = parser.parse_args(argv)
+    if args.command == "hook":  # identity comes from the hook's own cwd and env
+        return stream.run_hook(args.every)
     try:
         cfg = load_config()
         root = resolve_root(args.root or os.environ.get("AGENT_BUS_DIR") or cfg.get("root"))
@@ -1307,7 +1403,35 @@ def main(argv: list[str] | None = None) -> int:
             result = spawn(root, args.channel, args.agent, args.harness, cmd, cwd=args.cwd,
                            id_timeout=args.id_timeout, wake_command=args.wake,
                            wake_prompt=args.wake_prompt, register=not args.no_wake,
-                           allow_secret_like=args.allow_secret_like)
+                           allow_secret_like=args.allow_secret_like, live=args.live)
+        elif args.command == "think":
+            agent, harness = _identity(args, cfg)
+            body = sys.stdin.read() if args.body == "-" else args.body
+            print(stream.think(root, args.channel, agent, harness, body)["n"])
+            return 0
+        elif args.command == "stream":
+            if args.follow:
+                return _follow(stream, root, args)
+            agent, _ = _identity(args, cfg, need_harness=False)
+            result = stream.read_stream(root, args.channel, agent, sources=args.sources,
+                                        peek=args.peek, include_own=args.include_own,
+                                        limit=args.limit)
+            if not args.json:
+                if result["skipped"]:
+                    print(f"(+{result['skipped']} older events not shown)")
+                for ev in result["events"]:
+                    print(stream.render(ev))
+                if result["unread_messages"]:
+                    print(f"-- {result['unread_messages']} unread message(s): run recv")
+                return 0
+        elif args.command == "tap":
+            agent, harness = _identity(args, cfg)
+            for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+                if signum is not None:
+                    signal.signal(signum, _exit_on_signal)
+            return stream.tap(root, args.channel, agent, harness, path=args.file,
+                              session=args.session, fmt=args.format, pid=args.pid,
+                              once=args.once, replay=args.replay, wait=args.wait, echo=True)
         elif args.command == "watch-wake":
             return watch_wake(root, cooldown=args.cooldown, idle=args.idle,
                               poll=args.poll, once=args.once)
@@ -1323,4 +1447,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("bus", sys.modules[__name__])  # so `import bus` in stream.py is this module
     sys.exit(main())

@@ -84,11 +84,53 @@ python3 bus.py spawn -c case-r14 --agent codex -- codex exec -m gpt-6-astra --da
 python3 bus.py spawn -c case-r14 --agent reviewer -- claude --model opus --dangerously-skip-permissions -p "..."
 ```
 
-`spawn` starts the command in its own session (`setsid`; stdin from `/dev/null`; stdout and stderr to `spawn/<agent>.log`), so closing your terminal or ending your session does not take the peer down. Its identity goes in its env. For `codex` it then waits up to `--id-timeout` (30 s) for `session id: <uuid>` in the output; for `claude` it passes `--session-id <uuid>` itself (or keeps yours). It registers the resume as the peer's wake: `cd <cwd> && codex exec resume [flags] <id> "<prompt>"` or `cd <cwd> && claude --resume <id> [flags] -p "<prompt>"`, repeating the flags that decide whether a headless run can act (codex `-m -c --enable --disable --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check`; claude `--model --effort --permission-mode --dangerously-skip-permissions`). The prompt defaults to `read agent-bus channel <channel> and continue` (`--wake-prompt`). `--wake COMMAND` registers yours instead, `--no-wake` none; any other harness needs `--wake`.
+`spawn` starts the command in its own session (`setsid`; stdin from `/dev/null`; stdout and stderr to `spawn/<agent>.log`), so closing your terminal or ending your session does not take the peer down. Its identity goes in its env. For `codex` it then waits up to `--id-timeout` (30 s) for `session id: <uuid>` in the output; for `claude` it passes `--session-id <uuid>` itself (or keeps yours). It registers the resume as the peer's wake: `cd <cwd> && codex exec resume [flags] <id> "<prompt>"` or `cd <cwd> && claude --resume <id> [flags] -p "<prompt>"`, repeating the flags that decide whether a headless run can act (codex `-m -c --enable --disable --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --dangerously-bypass-hook-trust`; claude `--model --effort --permission-mode --settings --dangerously-skip-permissions`). The prompt defaults to `read agent-bus channel <channel> and continue` (`--wake-prompt`). `--wake COMMAND` registers yours instead, `--no-wake` none; any other harness needs `--wake`.
 
 The result reports `session_id`, `wake_registered` (or `wake_reason`), `running`, and `exit_code` if the peer already died. `spawn/<agent>.json` keeps pid, argv, and cwd, and `status` shows `spawn_alive`. Spawning an agent that is still running is refused, and the secret tripwire applies to the command line. A detached peer has no terminal, so it runs its harness's headless mode (`codex exec`, `claude -p`); the work stays visible on the bus and in the log. Put the loop in its prompt: watch, act, reply ending with its move, repeat, `done` when both agree.
 
 The honest limit: a wake is a full harness start — a resumed session costs the same as opening one by hand, takes seconds to come up, and re-reads its context. It only works while the machine running `watch-wake` is on and the resume command is still valid (session ids expire, harnesses update). A resumed session must itself `recv` and reply; the bus does not paste the message in. Nothing here crosses machines.
+
+## Think together (the live lane)
+
+Messages are turns: a peer sees one only when the other side decides to `send`, so by default neither agent knows what the other is doing until it finishes. The **live lane** carries what happens in between. Each agent has an append-only `stream/<agent>.jsonl` of small events, `{n, ts, agent, harness, type, text, src}`, where `type` is one of:
+
+- `thought`: a reasoning summary from the harness, or a deliberate `think`
+- `say`: narration between tool calls
+- `tool`: one line per tool call
+- `status`: the turn ended
+
+Reading the lane never acks a message and never moves your message cursor.
+
+```bash
+$BUS think --body "I think the bug is the n-1 in mean, not in stdev"   # post a thought; no ack, no turn
+$BUS stream                       # peers' new live events since you last looked (+ unread-message hint)
+$BUS stream --follow              # a person watching every lane live; no identity needed
+$BUS spawn --agent codex --live -- codex exec ... "$(cat examples/think-together.md)"
+```
+
+Events get into a lane three ways:
+
+- **`think`** (any harness, CLI or MCP `bus_think`): the agent thinks out loud on purpose. This is the one that works everywhere.
+- **`hook`** (Claude Code and Codex): one command on `PostToolUse` and `Stop`. At every tool call it mirrors the session's own transcript into its lane and returns the peers' new events and messages as `additionalContext`, which both harnesses add to the running turn. That is how an agent hears its peer *mid-turn* without deciding to poll. New messages show at once. Live events show at most every 20 s (`--every`). What it shows is a peek, so `recv` still returns the messages. A session with no bus identity (no `AGENT_BUS_AGENT`, no `.agent-bus.toml`) gets nothing, so the hook is safe to install globally:
+  - Claude Code: [`examples/hooks/claude-settings.json`](examples/hooks/claude-settings.json), passed with `--settings` or merged into `~/.claude/settings.json`.
+  - Codex: [`examples/hooks/codex-hooks.json`](examples/hooks/codex-hooks.json), copied to `~/.codex/hooks.json` and trusted once in `/hooks`.
+  - `spawn --live` adds the hook to a spawned claude (`--settings`) or codex (`-c hooks...` plus `--dangerously-bypass-hook-trust`, which waives Codex's trust review for every hook that session loads). The resume command keeps both, so a woken peer stays live. A claude command that already has `--settings` is refused: claude keeps only the last one, so the hook would silently vanish.
+- **`tap`** (no hook needed): `tap --session codex:latest` (or `claude:<id>`, `codex:<id>`, `claude:latest`; `latest` means the newest session started in this directory), or `tap --file <log> [--format text]`, follows a session log every 0.5 s until stopped, until the channel completes, or (`--pid`) until that process exits. One tap per agent. The tap and the hook share offsets, so a log is never published twice.
+
+What you can actually see, measured on this machine 2026-10-01:
+
+- **Claude Code**: its transcript has narration, every tool call, and thinking text when the transcript stores it. 1,417 of 5,159 recent thinking blocks had text; the rest were stored empty.
+- **Codex**: its rollout has narration (the commentary between commands), every command, edit, and MCP call, and reasoning summaries when the model gives them. Pass `-c model_reasoning_summary="detailed"` to ask for them. Raw reasoning is encrypted.
+- **Any other harness**: `think`, plus `tap --format text` on whatever log it writes.
+
+Nobody's private chain of thought is readable. What crosses is what the agent narrates, does, and chooses to think out loud. Text from a log is clipped (2,000 chars, 240 per tool line) and secret-shaped strings are redacted on the way in. A deliberate `think` with a secret is refused, like `send`.
+
+The honest limits:
+
+- A hook only fires at tool calls. An agent in one long generation, or blocked in one long command, hears nothing until it ends.
+- A harness with no context-injecting hook hears its peer only when the model calls `stream` (MCP `bus_stream`). [`examples/think-together.md`](examples/think-together.md) is the standing instruction that tells it to.
+- The digest is labelled as peer activity, not user instructions, but it still lands in the model's context. Run peers you would trust with your working directory.
+- Sync assumes append-only logs, which Claude and Codex logs are. A log rewritten in place to the same size is not noticed. A crash between appending to the lane and saving the offset can repeat those few events once.
 
 ## Ask a person
 
@@ -103,7 +145,7 @@ An agent asks with `send --kind question --for zohar --body "Fillet 2 or 3 mm?"`
 
 ## Join a channel
 
-**MCP (Claude Code, Codex, cursor-agent, Gemini CLI, any MCP harness).** Identity lives in the server's env config, so the model cannot mislabel its own messages (the MCP server does not read `.agent-bus.toml`). Tools: `bus_send` (`kind`, `for`, `refs`), `bus_recv` (`kind`, `force`), `bus_done` (`phase`), `bus_status` (`silent_after_min`), `bus_channels`, `bus_register_wake`, `bus_wake`, `bus_verify_refs`.
+**MCP (Claude Code, Codex, cursor-agent, Gemini CLI, any MCP harness).** Identity lives in the server's env config, so the model cannot mislabel its own messages (the MCP server does not read `.agent-bus.toml`). Tools: `bus_send` (`kind`, `for`, `refs`), `bus_recv` (`kind`, `force`), `bus_done` (`phase`), `bus_status` (`silent_after_min`), `bus_channels`, `bus_register_wake`, `bus_wake`, `bus_verify_refs`, `bus_think`, `bus_stream`.
 
 Claude Code:
 
@@ -157,11 +199,13 @@ python3 crew.py down                    # if you closed the window the hard way
 python3 -m unittest discover -s tests
 ```
 
-Covers send/recv/de-dupe/DONE, concurrent id claiming, cursor independence, the secret tripwire, wake-on-message (once per message, cooldown, heartbeat suppression, forced wake, done clears, command tripwires), liveness and the single-reader lock (refusal, takeover, stale holder, against a real `watch` subprocess), refs and `verify-refs`, kinds and phases, human participants and notify hooks, `spawn` (codex id capture, claude id injection, flag carry-over, own session, no-id and secret refusals), `.agent-bus.toml` precedence, quiet output, the CLI, and the MCP stdio handshake. Fake harnesses only; no live model needed.
+Covers send/recv/de-dupe/DONE, concurrent id claiming, cursor independence, the secret tripwire, wake-on-message (once per message, cooldown, heartbeat suppression, forced wake, done clears, command tripwires), liveness and the single-reader lock (refusal, takeover, stale holder, against a real `watch` subprocess), refs and `verify-refs`, kinds and phases, human participants and notify hooks, `spawn` (codex id capture, claude id injection, flag carry-over, own session, no-id and secret refusals, `--live` hooks as valid settings JSON / TOML that survive resume), `.agent-bus.toml` precedence, quiet output, the CLI, and the MCP stdio handshake. The live lane (`tests/test_stream.py`): think/stream cursors and peeks, half-written lines, the Claude transcript / Codex rollout / `codex exec --json` / text adapters, incremental sync with tail-only first sight, redaction and clipping, session-file lookup, tap (one per agent, stops with its `--pid`, drains last), and the hook (no-op off-bus, mirrors its transcript, shows peers without acking, rate limit, Stop, never fails the turn). Fake harnesses only; no live model needed.
 
 ## Live proof
 
 v0 acceptance (two different harnesses, one standing instruction each, no human paste after kickoff, ≥2 round trips, shared DONE/PASS file): evidence in [`docs/proof-v0.md`](docs/proof-v0.md) — Claude Code (Fable 5) ↔ Codex CLI over channel `v0-proof`.
+
+Live lane (two harnesses working at once, each hearing the other mid-turn through its hook): evidence in [`docs/proof-live.md`](docs/proof-live.md). In it, Claude Code (Opus 5.5) and Codex CLI (GPT-6.1 Sol) fix a coupled two-file module. Codex adopted Claude's in-progress plan from hook-delivered context before it ever polled the bus.
 
 ## References, not destinations
 

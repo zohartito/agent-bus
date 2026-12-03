@@ -14,6 +14,7 @@ import os
 import sys
 
 import bus
+import stream
 
 SERVER_INFO = {"name": "agent-bus", "version": "0.1.0"}
 DEFAULT_TIMEOUT = 25.0  # keep MCP waits short; poll again instead
@@ -144,6 +145,38 @@ TOOLS = [
             "required": ["seq"],
         },
     },
+    {
+        "name": "bus_think",
+        "description": "Post one thought to your live lane while you work: a hypothesis, a doubt, "
+                       "the plan you are about to try. Peers see it on their next bus_stream (or "
+                       "mid-turn through the hook). Not a message: nobody acks it, no turn passes. "
+                       "Think out loud often and briefly; never put secrets on the bus.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"body": {"type": "string", "description": "The thought."},
+                           "channel": {"type": "string"}},
+            "required": ["body"],
+        },
+    },
+    {
+        "name": "bus_stream",
+        "description": "Your peers' live lane since you last looked: their thoughts, narration, "
+                       "and tool calls as they work, before they send anything. Call it between "
+                       "steps to think together. Never acks a message; unread_messages says "
+                       "whether a bus_recv is due.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string"},
+                "from": {"type": "array", "items": {"type": "string"},
+                         "description": "Only these peers."},
+                "peek": {"type": "boolean",
+                         "description": "Read without moving your stream cursor."},
+                "limit": {"type": "integer",
+                          "description": "Newest N events only (default 30)."},
+            },
+        },
+    },
 ]
 
 
@@ -206,6 +239,15 @@ def call_tool(name: str, arguments: dict):
         return bus.wake_agent(root, _channel(arguments), arguments.get("agent", ""), source="bus_wake")
     if name == "bus_verify_refs":
         return bus.verify_refs(root, _channel(arguments), int(arguments.get("seq", 0)))
+    if name == "bus_think":
+        agent, harness = _identity()
+        return stream.think(root, _channel(arguments), agent, harness, arguments.get("body", ""))
+    if name == "bus_stream":
+        agent, _ = _identity()
+        return stream.read_stream(root, _channel(arguments), agent,
+                                  sources=arguments.get("from") or None,
+                                  peek=bool(arguments.get("peek", False)),
+                                  limit=int(arguments.get("limit") or 30))
     raise bus.BusError(f"unknown tool {name!r}")
 
 

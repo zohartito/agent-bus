@@ -1,0 +1,11 @@
+{
+  "description": "agent-bus live lane: mirror this session into its lane and show peers' live activity mid-turn. A no-op unless the session is on a bus (AGENT_BUS_AGENT or .agent-bus.toml).",
+  "hooks": {
+    "PostToolUse": [
+      {"hooks": [{"type": "command", "command": "python3 ~/projects/agent-bus/bus.py hook", "timeout": 10}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "python3 ~/projects/agent-bus/bus.py hook", "timeout": 10}]}
+    ]
+  }
+}
