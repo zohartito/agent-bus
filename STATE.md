@@ -4,7 +4,7 @@
 A local mailbox where any coding agent (Claude Code, Codex CLI/Desktop, T3 threads) can ask another and get the answer itself, and every agent waits for the replies it is owed. No human relaying.
 
 ## In progress
-- ZOH-520: conversations that wake and wait. Branch `fix/conversation-wake-wait`, not pushed. Code, tests, docs and the live proofs are done; waiting on Zohar's review of the branch.
+- ZOH-520: conversations that wake and wait. Branch `fix/conversation-wake-wait`, not pushed. Code, tests, docs, live proofs and an independent Codex review (19 findings, fixed with tests) are done; waiting on Zohar to review and merge the branch.
 - Needs Zohar: ZOH-521 (load the watch-wake launchd job or not), ZOH-522 (apply the claude-chrome resume-and-wait wake on encino-ds920-recovery).
 - Backlog: ZOH-523 (codex spawn wake fails once Desktop holds the thread), ZOH-25 (recovered).
 
@@ -17,7 +17,7 @@ A local mailbox where any coding agent (Claude Code, Codex CLI/Desktop, T3 threa
 - `install-daemon` only prints. Loading launchd is Zohar's call.
 
 ## How to verify
-- `python3 -m unittest discover -s tests` (171 tests) and `python3 -m pytest -q`.
+- `python3 -m unittest discover -s tests` (183 tests) and `python3 -m pytest -q`.
 - Live: `docs/proof-three-way.md` (channel `bus-selftest-20261203`, VERDICT PASS; Desktop channel `bus-selftest-20261203-desktop`).
 
 ## Gotchas
