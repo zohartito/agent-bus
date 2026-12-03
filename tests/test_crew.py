@@ -2,10 +2,12 @@
 
 import json
 import os
+import random
 import shlex
 import subprocess
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -100,6 +102,16 @@ class ParseTests(CrewCase):
         with self.assertRaises(crew.CrewError) as ctx:
             crew.load_config(self.write_toml(self.two_seat()))
         self.assertIn("secret", str(ctx.exception).lower())
+
+    def test_rejects_telegram_bot_token_prompt(self):
+        token = f"{random.randint(10**8, 10**10 - 1)}:AA{uuid.uuid4().hex[:16]}-{uuid.uuid4().hex[:16]}"
+        prompt = self.dir / "prompts" / "orch.md"
+        for text in (f"token {token}\n", f"post to https://api.telegram.org/bot{token}/getMe\n"):
+            prompt.write_text(text, encoding="utf-8")
+            with self.assertRaises(crew.CrewError) as ctx:
+                crew.load_config(self.write_toml(self.two_seat()))
+            self.assertIn("telegram bot token", str(ctx.exception))
+            self.assertNotIn(token.split(":")[1], str(ctx.exception))
 
 
 class CommandTests(CrewCase):
