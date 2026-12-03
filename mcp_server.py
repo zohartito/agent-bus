@@ -64,8 +64,8 @@ TOOLS = [
                        "replies (a message from it with reply_to = this seq, or addressed back to "
                        "you), up to wait_s. status: reply, timeout, unreachable (sent, but nobody "
                        "will read it: no live watch and no wake), or done (it posted done). On "
-                       "timeout keep waiting with bus_recv(from=[agent], reply_to=seq, wait=true) "
-                       "in a loop; do not ask again. Never moves your cursor.",
+                       "timeout keep waiting with bus_recv(from=[agent], wait=true) in a loop; "
+                       "do not ask again. Never moves your cursor.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -243,7 +243,11 @@ def _channel(arguments: dict) -> str:
 
 
 def _int_or_none(value):
-    return None if value is None else int(value)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value):
+        raise bus.BusError(f"expected an integer seq, got {value!r}")
+    return int(value)
 
 
 def _reach_notes(result: dict) -> None:
@@ -279,8 +283,10 @@ def call_tool(name: str, arguments: dict):
                          refs=arguments.get("refs") or None, session=bus.session_key())
         _reach_notes(dict(result, reach=[result["reach"]]))
         if result["status"] == "timeout":
-            _notes.append(f"no reply yet: keep waiting with bus_recv(from=[\"{result['for']}\"], "
-                          f"reply_to={result['seq']}, wait=true); do not ask again")
+            _notes.append(f"no reply to seq {result['seq']} yet: keep waiting with "
+                          f"bus_recv(from=[\"{result['for']}\"], wait=true) in a loop until a "
+                          f"message with reply_to={result['seq']}, one addressed to you, or a "
+                          "done arrives; do not ask again")
         return result
     if name == "bus_recv":
         agent, harness = _identity()

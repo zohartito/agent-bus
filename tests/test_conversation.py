@@ -219,7 +219,12 @@ class ReachTests(Case):
         bus.register_wake(self.root, "ch", "beta", "beta-h", "true")
         self.assertEqual(self.reach("beta", idle=0)["state"], "unreachable")  # nobody runs it
         self.assertEqual(self.reach("beta", idle=0, will_wake=True)["state"], "wakeable")
-        (self.root / "watch-wake.pid").write_text(f"{os.getpid()}\n")  # a live daemon
+        (self.root / "watch-wake.pid").write_text(f"{os.getpid()}\n")
+        self.assertEqual(self.reach("beta", idle=0)["state"], "unreachable")  # a pid is not a daemon
+        import fcntl
+        life = os.open(self.root / "watch-wake.lock", os.O_RDWR | os.O_CREAT)
+        self.addCleanup(os.close, life)
+        fcntl.flock(life, fcntl.LOCK_EX)  # what a running watch-wake holds for its lifetime
         r = self.reach("beta", idle=0)
         self.assertEqual(r["state"], "wakeable")
         self.assertIn("watch-wake", r["reason"])
@@ -489,6 +494,109 @@ class DaemonTests(Case):
         self.assertIn("watch-wake", plist["ProgramArguments"])
 
 
+class ReviewFixTests(Case):
+    """Regressions for the defects an independent review found on 2026-12-03."""
+
+    def setUp(self):
+        super().setUp()
+        self.woke = self.root / "woke.txt"
+        self.cmd = f"echo \"$AGENT_BUS_AGENT\" >> {self.woke}"
+
+    def test_a_bad_name_is_refused_before_any_lease_is_written(self):
+        out = run_bus(["recv", "-c", "ch", "--as", "../escape"], self.root,
+                      env={"CODEX_THREAD_ID": "t"})
+        self.assertNotEqual(out.returncode, 0)
+        self.assertEqual(list(self.root.rglob("escape*")), [])
+
+    def test_a_broken_lease_store_never_fails_send_or_recv(self):
+        self.send("alpha", "first")
+        (self.ch() / "identities").write_text("not a folder")
+        self.assertEqual(self.send("alpha", "still sent", session="codex:A")["seq"], 2)
+        self.assertIsNone(bus.touch_identity(self.root, "ch", "beta", "h", "codex:B"))
+        (self.ch() / "identities").unlink()
+        (self.ch() / "identities").mkdir()
+        (self.ch() / "identities" / "alpha.json").write_text("[1, 2]")
+        self.assertNotIn("identity_warning", self.send("alpha", "x", session="codex:A"))
+
+    def test_re_registering_keeps_one_wake_per_message(self):
+        bus.register_wake(self.root, "ch", "beta", "beta-h", self.cmd)
+        seq = self.send("alpha", "q", for_agent="beta")["seq"]
+        self.assertTrue(bus.wake_agent(self.root, "ch", "beta", seq=seq, cooldown=0,
+                                       wait=True)["woke"])
+        bus.register_wake(self.root, "ch", "beta", "beta-h", self.cmd + " # again")
+        self.assertEqual(bus.get_wake(self.root, "ch", "beta")["last_wake_seq"], seq)
+        self.assertIsNone(bus._ask_wake(self.root, "ch", "beta", seq, idle=0, cooldown=0))
+
+    def test_ask_does_not_wake_a_peer_that_already_read_the_question(self):
+        bus.register_wake(self.root, "ch", "beta", "beta-h", self.cmd)
+        seq = self.send("alpha", "q", for_agent="beta")["seq"]
+        bus.recv(self.root, "ch", "beta")  # read it, then went quiet
+        self.assertIsNone(bus._ask_wake(self.root, "ch", "beta", seq, idle=0, cooldown=0))
+
+    def test_wait_zero_still_wakes_and_an_early_done_is_done(self):
+        bus.register_wake(self.root, "ch", "beta", "beta-h", self.cmd)
+        out = bus.ask(self.root, "ch", "alpha", "alpha-h", "beta", "q", wait=0)
+        self.assertEqual((out["status"], len(out["woken"])), ("timeout", 1))
+        bus.post_done(self.root, "ch", "gamma", "gamma-h", "PASS", "left")
+        self.send("gamma", "late reply")  # after done: not a reply anyone waits for
+        out = bus.ask(self.root, "ch", "alpha", "alpha-h", "gamma", "still there?", wait=5)
+        self.assertEqual(out["status"], "unreachable")
+
+    def test_ask_usage_errors_exit_1_not_2(self):
+        out = run_bus(["ask", "-c", "ch", "--as", "a", "--harness", "h", "--for", "b",
+                       "--kind", "done", "--body", "x"], self.root)
+        self.assertEqual(out.returncode, 1)
+        out = run_bus(["ask", "-c", "ch", "--as", "a", "--harness", "h", "--body", "x"], self.root)
+        self.assertEqual(out.returncode, 1)  # --for missing
+        self.assertEqual(run_bus(["recv", "--nonsense"], self.root).returncode, 2)  # others unchanged
+
+    def test_a_person_who_is_polling_is_live(self):
+        bus.send(self.root, "ch", "zohar", "human", "hi")
+        self.assertEqual(bus.reachability(self.root, "ch", "zohar")["state"], "unreachable")
+        self.poll_as("zohar")  # a person running watch in a terminal, no notify hook
+        self.assertEqual(bus.reachability(self.root, "ch", "zohar")["state"], "live")
+        self.assertEqual(bus.reachability(self.root, "ch", "zohar", idle=0)["state"],
+                         "unreachable")
+
+    def test_overlapping_wakes_that_exit_newest_first(self):
+        log = self.ch("ch") / "wake" / "log.jsonl"
+        log.parent.mkdir(parents=True)
+        older = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(older.wait)
+        self.addCleanup(older.kill)
+        lines = [{"event": "launch", "agent": "beta", "seq": 1, "pid": older.pid},
+                 {"event": "launch", "agent": "beta", "seq": 2, "pid": 999999},
+                 {"event": "exit", "agent": "beta", "seq": 2, "pid": 999999}]
+        log.write_text("".join(json.dumps(e) + "\n" for e in lines))
+        self.assertEqual(bus._wake_running(self.ch(), "beta")["pid"], older.pid)
+
+    def test_send_wake_in_cooldown_reports_unreachable(self):
+        bus.register_wake(self.root, "ch", "beta", "beta-h", self.cmd)
+        first = self.send("alpha", "one", for_agent="beta", wake=True)
+        self.assertTrue(first["woken"][0]["woke"])
+        self.assertTrue(wait_until(lambda: bus._wake_running(self.ch(), "beta") is None))
+        second = self.send("alpha", "two", for_agent="beta", wake=True, idle=0)
+        self.assertFalse(second["woken"][0]["woke"])
+        self.assertEqual(second["reach"][0]["state"], "unreachable")
+        self.assertIn("cooldown", second["reach"][0]["reason"])
+
+    def test_exec_only_flags_stay_before_fork_and_resume(self):
+        argv = ["codex", "exec", "-s", "read-only", "-m", "gpt", "--add-dir=/x", "go"]
+        self.assertEqual(bus.fork_argv(argv, PARENT),
+                         ["codex", "exec", "-s", "read-only", "--add-dir=/x", "fork", "-m", "gpt",
+                          PARENT, "go"])
+        cmd = shlex.split(bus.resume_command("codex", FORK, "ch", "/w", argv).split("&&", 1)[1])
+        self.assertEqual(cmd[:cmd.index("resume")], ["codex", "exec", "-s", "read-only",
+                                                     "--add-dir=/x"])
+        self.assertEqual(cmd[cmd.index("resume") + 1:], ["-m", "gpt", FORK,
+                                                         "read agent-bus channel ch and continue"])
+
+    def test_a_half_written_id_is_never_captured(self):
+        self.assertIsNone(bus.find_session_id(f"session id: {PARENT[:20]}"))
+        self.assertIsNone(bus.find_session_id(f"session id: {FORK[:12]}", (PARENT,)))
+        self.assertEqual(bus.find_session_id(f"session id: {FORK}\n"), FORK)
+
+
 class McpConversationTests(unittest.TestCase):
     def call(self, tmp, calls, env=None):
         full = dict(os.environ, AGENT_BUS_DIR=tmp, AGENT_BUS_AGENT="alpha",
@@ -518,9 +626,18 @@ class McpConversationTests(unittest.TestCase):
             timeout = json.loads(out[2]["content"][0]["text"])
             self.assertEqual(timeout["status"], "timeout")
             self.assertIn(f"reply_to={timeout['seq']}", out[2]["content"][-1]["text"])
+            self.assertIn('bus_recv(from=["beta"], wait=true)', out[2]["content"][-1]["text"])
             self.assertEqual(json.loads(out[3]["content"][0]["text"])["reply_to"], 1)
             got = json.loads(out[4]["content"][0]["text"])
             self.assertEqual([m["body"] for m in got], ["warm up"])
+
+    def test_reply_to_must_be_an_integer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bus.send(Path(tmp), "m", "beta", "beta-h", "q")
+            out = self.call(tmp, [("bus_send", {"body": "a", "reply_to": True}),
+                                  ("bus_send", {"body": "a", "reply_to": 1.9}),
+                                  ("bus_send", {"body": "a", "reply_to": 1.0})])
+            self.assertEqual([out[i]["isError"] for i in (1, 2, 3)], [True, True, False])
 
     def test_bus_recv_warns_a_second_session(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -36,7 +36,7 @@ Without a config file, `--as NAME --harness H` or the env vars work the same; pr
 ## Protocol
 
 - **Message**: `{seq, id, ts, channel, agent, harness, kind, body}` — identity on every message — plus `for`, `reply_to` (the seq it answers), `refs` and `ask` when used.
-- **Ask and reply**: `ask --for X --body "..."` sends (kind `question` by default), wakes X if X is not live, and blocks until X replies: a later message from X with `reply_to` = that seq, or addressed back to the asker (`--for`). Exit 0 reply, 2 timeout (`--wait`, default 300 s), 3 unreachable (sent, but nobody will read it), 4 X posted `done` instead; a refused ask exits 1. While it waits it checks X every 5 s and wakes it once if X went idle without answering. `ask` never moves the asker's cursor, so the next `recv` shows the reply too. Answer with `send --reply-to SEQ --for ASKER`. `watch --from X` / `--reply-to SEQ` wait until a matching message lands, then return (and ack) everything new, so a message from someone else in between is never skipped; on `--peek`/`--after` they filter instead.
+- **Ask and reply**: `ask --for X --body "..."` sends (kind `question` by default), wakes X if X is not live, and blocks until X replies: a later message from X with `reply_to` = that seq, or addressed back to the asker (`--for`). Exit 0 reply, 2 timeout (`--wait`, default 300 s), 3 unreachable (sent, but nobody will read it), 4 X posted `done` instead; a refused ask exits 1. While it waits it checks X every 5 s and wakes it once if X went idle without reading the question (never twice for one message, never while X is live). `ask` never moves the asker's cursor, so the next `recv` shows the reply too. Answer with `send --reply-to SEQ --for ASKER`. `watch --from X` / `--reply-to SEQ` wait until a matching message lands, then return (and ack) everything new, so a message from someone else in between is never skipped; on `recv --peek`/`--after` they filter instead.
 - **Reach**: `send` and `ask` report each recipient as `live` (watching, polled within `--idle`, or a spawned or woken session of it is running), `wakeable` (a wake is registered and this call or a running `watch-wake` will run it), `notify` (a person with a notify hook) or `unreachable`, and print one `warning:` line per unreachable recipient. A message without `--for` reports every other open non-human participant. `status` shows `reach` per participant, `watch_wake_pid`, and `awaiting`: questions, reviews and asks addressed to an agent that it has not answered yet, with their age.
 - **Identity lease**: `identities/<agent>.json` records which harness session last spoke as each name (`claude:<CLAUDE_CODE_SESSION_ID>`, `codex:<CODEX_THREAD_ID>`, or `AGENT_BUS_SESSION`). A send or acking read from a *different* session prints a warning and takes the name over: two sessions under one name share one cursor, so one acks mail the other never sees. `spawn` gives the name to the session it started (`--fork-of` records `forked_from`); spawn and wakes never pass the launcher's own session id on.
 - **Kinds**: `send --kind` takes `message` (default), `plan`, `question`, `answer`, `checkpoint`, `review`, `blocker`; `done` and `phase` come only from `done`. `recv --kind K` (repeatable) is a filtered *view*: like `--after` it never moves your cursor, so a filter can never swallow a message you did not look at. Plain `recv`/`watch` acks.
@@ -60,7 +60,8 @@ Env vars: `AGENT_BUS_DIR` (root, default `~/.agent-bus`), `AGENT_BUS_AGENT`, `AG
 python3 bus.py join -c demo --wake 'codex exec resume 019a-... "read agent-bus channel demo and continue"'
 python3 bus.py join -c demo --wake 'claude --resume 7f3c-... -p "read agent-bus channel demo and continue"'
 
-# one daemon per machine (a pid file under the root refuses a second one):
+# one daemon per machine: it holds watch-wake.lock under the root for life, which refuses a second
+# one and is how status knows it is running (watch_wake_pid); a leftover pid file proves nothing:
 python3 bus.py watch-wake                  # --cooldown 120 --idle 60 --poll 1
 python3 bus.py watch-wake --once           # one sweep, wait for the wakes, exit (cron-friendly)
 
@@ -178,7 +179,7 @@ $BUS status -c $CH      # reach per agent; awaiting = answers still owed; who ho
 
 What each side does:
 
-- **Asker**: `ask --for X`. Exit 0 is a reply, 2 a timeout, 3 means nobody will read it, 4 means X posted done. After a timeout, keep waiting with `watch --from X --reply-to SEQ`; don't ask again.
+- **Asker**: `ask --for X`. Exit 0 is a reply, 2 a timeout, 3 means nobody will read it, 4 means X posted done. After a timeout, keep waiting with `watch --from X` until its reply, a message addressed back to you, or its done arrives; don't ask again.
 - **Answerer**: `recv`, then `send --reply-to SEQ --for ASKER`, then `watch --from ASKER --timeout 120` in a loop for a few minutes. Answer follow-ups the same way, and exit when the asker is done. The standing instructions in [`examples/`](examples/) say exactly this. A one-shot reader told to "answer, then exit" cannot hold a conversation; registering its wake with `join --resume` also keeps its context for the next question.
 - **Peers ask each other** the same way: `codex` can `ask --for reader` directly.
 - **An MCP-only peer** (no shell, so no `sleep`) waits with `bus_ask`, then `bus_recv(from=[X], reply_to=SEQ, wait=true)` in a loop. Each call waits up to `timeout_s` (default 25 s, under the clients' tool timeouts), so a 5-minute wait takes about a dozen calls. That is expected, not a failure.

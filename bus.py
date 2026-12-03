@@ -78,7 +78,8 @@ _DETACHED: list = []  # supervisors nobody waits for; polled on the next launch
 
 # `session id: <uuid>` (codex exec), `"thread_id":"<uuid>"` (codex exec --json).
 SESSION_ID_RE = re.compile(
-    r"(?:session[ _-]?id|thread_id)\"?\s*[:=]\s*\"?([0-9A-Za-z][0-9A-Za-z_-]{7,})", re.I)
+    r"(?:session[ _-]?id|thread_id)\"?\s*[:=]\s*\"?([0-9A-Za-z][0-9A-Za-z_-]{7,})"
+    r"(?=[^0-9A-Za-z_-])", re.I)  # terminated: a half-written id never matches
 DEFAULT_HARNESS = {"codex": "codex-cli", "claude": "claude-code"}
 # Flags a headless resume must repeat to act like the spawned session
 # (model, and whether it may run tools unattended): name -> values it takes.
@@ -95,6 +96,12 @@ RESUME_FLAGS = {
                "--add-dir": -1, "--append-system-prompt": 1, "--agents": 1,
                "--fallback-model": 1},
 }
+# codex exec flags that fork and resume refuse after their subcommand (0.173.0):
+# they go between `exec` and `fork`/`resume`. A resume must keep the sandbox.
+CODEX_EXEC_ONLY = {"-s": 1, "--sandbox": 1, "-p": 1, "--profile": 1, "--add-dir": 1,
+                   "--oss": 0, "--local-provider": 1, "--approve-for-me": 0, "-C": 1, "--cd": 1,
+                   "--color": 1}
+CODEX_RESUME_PRE = {k: v for k, v in CODEX_EXEC_ONLY.items() if k not in ("-C", "--cd", "--color")}
 # codex exec flags that take a value: the token after one is never the prompt.
 CODEX_VALUE_FLAGS = {"-m", "--model", "-c", "--config", "--enable", "--disable", "-i", "--image",
                      "-p", "--profile", "-C", "--cd", "-s", "--sandbox", "--color", "-o",
@@ -370,6 +377,11 @@ def send(root: Path, channel: str, agent: str, harness: str, body: str,
                            cooldown=cooldown, source="send --wake")
                 for peer in peers
             ]
+            refused = {w["agent"]: w["reason"] for w in result["woken"] if not w["woke"]}
+            for r in result["reach"]:
+                if r["state"] == "wakeable" and r["agent"] in refused and not _daemon_pid(root):
+                    r.update(state="unreachable", reason=f"its wake did not run "
+                             f"({refused[r['agent']]}) and no watch-wake daemon will retry")
         if for_agent:
             result["notified"] = _notify(root, ch, record)
         return result
@@ -728,13 +740,23 @@ def touch_identity(root: Path, channel: str, agent: str, harness: str | None,
                    session: str | None) -> dict | None:
     """Record that `session` speaks as `agent`. Returns a warning when a different
     session held the name; the caller's session holds it from now on."""
+    agent = _valid_name("agent", agent)
     if not session:
         return None  # a plain shell with no harness session: nothing to compare
+    try:
+        return _touch_identity(root, channel, agent, harness, session)
+    except OSError:
+        return None  # bookkeeping only: it must never fail the send or read it rides on
+
+
+def _touch_identity(root: Path, channel: str, agent: str, harness: str | None,
+                    session: str) -> dict | None:
     ch = _channel_dir(root, channel, create=True)
     path = _identity_path(ch, agent)
     path.parent.mkdir(exist_ok=True)
     with _flock(ch / "identities" / f"{agent}.lock"):
-        held = _read_json(path) or {}
+        held = _read_json(path)
+        held = held if isinstance(held, dict) else {}
         now = _now_iso()
         if held.get("session") == session:
             _write_json(ch, path, dict(held, last_seen=now))
@@ -759,13 +781,23 @@ def touch_identity(root: Path, channel: str, agent: str, harness: str | None,
 
 
 def transfer_identity(root: Path, channel: str, agent: str, harness: str, session: str,
-                      forked_from: str | None = None) -> dict:
-    """Hand `agent` to `session` (spawn --fork-of): the fork speaks for the name now."""
+                      forked_from: str | None = None) -> dict | None:
+    """Hand `agent` to `session` (spawn): the new session speaks for the name now."""
+    agent = _valid_name("agent", agent)
+    try:
+        return _transfer_identity(root, channel, agent, harness, session, forked_from)
+    except OSError:
+        return None
+
+
+def _transfer_identity(root: Path, channel: str, agent: str, harness: str, session: str,
+                       forked_from: str | None) -> dict:
     ch = _channel_dir(root, channel, create=True)
     path = _identity_path(ch, agent)
     path.parent.mkdir(exist_ok=True)
     with _flock(ch / "identities" / f"{agent}.lock"):
-        held = _read_json(path) or {}
+        held = _read_json(path)
+        held = held if isinstance(held, dict) else {}
         now = _now_iso()
         record = {"agent": agent, "session": session, "harness": harness, "host": HOST,
                   "since": now, "last_seen": now, "forked_from": forked_from}
@@ -780,7 +812,20 @@ def transfer_identity(root: Path, channel: str, agent: str, harness: str, sessio
 
 
 def _daemon_pid(root: Path) -> int | None:
-    """pid of the watch-wake daemon serving this root, if one is running."""
+    """pid of the watch-wake daemon serving this root, if one is running: it holds
+    watch-wake.lock for its lifetime, so a stale pid file or a reused pid is not one."""
+    if fcntl is not None:
+        lock = root / "watch-wake.lock"
+        if not lock.exists():
+            return None
+        fd = os.open(lock, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return None  # nobody holds it
+        except BlockingIOError:
+            pass
+        finally:
+            os.close(fd)
     try:
         pid = int((root / "watch-wake.pid").read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
@@ -793,19 +838,20 @@ def _wake_running(ch: Path, agent: str) -> dict | None:
     log = ch / "wake" / "log.jsonl"
     if not log.is_file():
         return None
-    last = None
+    open_launches: dict = {}
     for line in log.read_text(encoding="utf-8").splitlines():
         try:
             entry = json.loads(line)
         except ValueError:
             continue
-        if entry.get("agent") != agent:
+        if not isinstance(entry, dict) or entry.get("agent") != agent:
             continue
         if entry.get("event") == "launch":
-            last = entry
-        elif entry.get("event") == "exit" and last and entry.get("pid") == last.get("pid"):
-            last = None
-    return last if last and _pid_alive(int(last.get("pid") or 0)) else None
+            open_launches[entry.get("pid")] = entry
+        elif entry.get("event") == "exit":
+            open_launches.pop(entry.get("pid"), None)
+    alive = [e for e in open_launches.values() if _pid_alive(int(e.get("pid") or 0))]
+    return alive[-1] if alive else None
 
 
 def _is_human(ch: Path, agent: str, msgs: list[dict] | None = None) -> bool:
@@ -832,16 +878,16 @@ def reachability(root: Path, channel: str, agent: str, idle: float = DEFAULT_IDL
 
     if (ch / "done" / f"{agent}.json").is_file():
         return verdict("unreachable", "it posted done and left the channel")
-    if _is_human(ch, agent, _msgs):
-        if (ch / "notify" / f"{agent}.json").is_file():
-            return verdict("notify", "a person; their notify hook forwards messages for them")
-        return verdict("unreachable", "a person with no notify hook: tell them yourself")
     holder = watch_holder(ch, agent)
     if holder is not None:
         return verdict("live", f"watching (pid {holder.get('pid')})")
     age = _heartbeat_age(ch, agent)
     if age is not None and age < idle:
         return verdict("live", f"polled {age:.0f}s ago")
+    if _is_human(ch, agent, _msgs):
+        if (ch / "notify" / f"{agent}.json").is_file():
+            return verdict("notify", "a person; their notify hook forwards messages for them")
+        return verdict("unreachable", "a person with no notify hook: tell them yourself")
     spawned = _read_json(ch / "spawn" / f"{agent}.json")
     if spawned and _spawn_alive(spawned):
         return verdict("live", f"its spawned session is running (pid {spawned.get('pid')})")
@@ -897,7 +943,11 @@ def _ask_wake(root: Path, channel: str, target: str, seq: int, idle: float,
     reg = get_wake(root, channel, target) or {}
     if float(reg.get("last_wake_epoch", 0.0)) and int(reg.get("last_wake_seq", 0)) >= seq:
         return None  # one wake per message; that wake's session had its chance
-    return wake_agent(root, channel, target, seq=seq, force=True, cooldown=cooldown,
+    if _read_cursor(_channel_dir(root, channel), target) >= seq:
+        return None  # it already read the question
+    # Not forced: the launch re-checks the heartbeat under the wake lock, so a peer
+    # that started polling since the check above is left alone.
+    return wake_agent(root, channel, target, seq=seq, force=False, cooldown=cooldown,
                       idle=idle, source="ask")
 
 
@@ -924,22 +974,26 @@ def ask(root: Path, channel: str, agent: str, harness: str, for_agent: str, body
               "woken": [], "replies": []}
     if sent.get("identity_warning"):
         result["identity_warning"] = sent["identity_warning"]
-    if result["reach"]["state"] == "unreachable":
-        return dict(result, status="unreachable")
     ch = _channel_dir(root, channel)
-    deadline = time.monotonic() + max(wait, 0.0)
-    next_check = 0.0
-    while True:
-        _touch_heartbeat(ch, agent)  # the asker is waiting, not gone: no wake for it
+
+    def outcome() -> dict | None:
         theirs = [m for m in _read_after(ch, seq) if m["agent"] == for_agent]
         replies = [m for m in theirs if m.get("reply_to") == seq or m.get("for") == agent]
         if replies:
             return dict(result, status="reply", replies=replies)
-        if any(m["kind"] == "done" for m in theirs):
-            return dict(result, status="done", replies=[m for m in theirs if m["kind"] == "done"])
+        dones = [m for m in theirs if m["kind"] == "done"]
+        return dict(result, status="done", replies=dones) if dones else None
+
+    if result["reach"]["state"] == "unreachable":
+        return outcome() or dict(result, status="unreachable")
+    deadline = time.monotonic() + max(wait, 0.0)
+    next_check = 0.0
+    while True:
+        _touch_heartbeat(ch, agent)  # the asker is waiting, not gone: no wake for it
+        found = outcome()
+        if found:
+            return found
         now = time.monotonic()
-        if now >= deadline:
-            return dict(result, status="timeout")
         if now >= next_check:  # it may have gone idle without answering: wake it once
             next_check = now + recheck
             woke = _ask_wake(root, channel, for_agent, seq, idle, cooldown)
@@ -947,6 +1001,8 @@ def ask(root: Path, channel: str, agent: str, harness: str, for_agent: str, body
                 result["woken"].append(woke)
             elif woke is not None:
                 result["wake_note"] = woke["reason"]  # e.g. cooldown: retried next check
+        if time.monotonic() >= deadline:  # after the first wake, so --wait 0 still wakes
+            return outcome() or dict(result, status="timeout")
         time.sleep(poll)
 
 
@@ -998,10 +1054,16 @@ def register_wake(root: Path, channel: str, agent: str, harness: str, command: s
     harness = _valid_name("harness", harness)
     ch = _channel_dir(root, channel, create=True)
     _check_hook(ch, "wake", command, allow_secret_like)
-    record = {"agent": agent, "harness": harness, "command": command,
-              "registered_ts": _now_iso(), "last_wake_seq": 0, "last_wake_epoch": 0.0,
-              "last_wake_ts": None}
-    _write_json(ch, _wake_path(ch, agent), record)
+    with _flock(_wake_dir(ch) / f"{agent}.lock"):  # the lock _launch_wake reserves under
+        previous = _read_json(_wake_path(ch, agent))
+        previous = previous if isinstance(previous, dict) else {}
+        record = {"agent": agent, "harness": harness, "command": command,
+                  "registered_ts": _now_iso(),
+                  # kept across re-registration: still one wake per message
+                  "last_wake_seq": int(previous.get("last_wake_seq") or 0),
+                  "last_wake_epoch": float(previous.get("last_wake_epoch") or 0.0),
+                  "last_wake_ts": previous.get("last_wake_ts")}
+        _write_json(ch, _wake_path(ch, agent), record)
     return record
 
 
@@ -1071,7 +1133,7 @@ def _launch_wake(root: Path, channel: str, agent: str, seq: int, force: bool,
             "--seq", str(seq), "--source", source]
     if force:
         argv.append("--forced")
-    env = dict(os.environ)
+    env = _scrub_session_env(dict(os.environ))
     env[WAKE_COMMAND_ENV] = reg["command"]
     with (_wake_dir(ch) / f"{agent}.out").open("ab") as out:
         proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
@@ -1194,6 +1256,14 @@ def watch_wake(root: Path, cooldown: float = DEFAULT_COOLDOWN, idle: float = DEF
         other = None
     if other and other != os.getpid() and _pid_alive(other):
         raise BusError(f"watch-wake is already running on this machine (pid {other})")
+    if fcntl is not None:  # held for life: status trusts the lock, not a reusable pid
+        life_fd = os.open(root / "watch-wake.lock", os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(life_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(life_fd)
+            raise BusError("watch-wake is already running on this machine (it holds "
+                           f"{root / 'watch-wake.lock'})") from None
     pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so `kill` still removes the pid file
     print(f"watch-wake: root={root} cooldown={cooldown:g}s idle={idle:g}s poll={poll:g}s",
@@ -1329,7 +1399,8 @@ def resume_command(kind: str, session_id: str, channel: str, cwd: str,
     prompt = prompt or f"read agent-bus channel {channel} and continue"
     flags = _carry_flags(RESUME_FLAGS[kind], argv[1:])
     if kind == "codex":
-        cmd = [argv[0], "exec", "resume", *flags, session_id, prompt]
+        pre = _carry_flags(CODEX_RESUME_PRE, argv[1:])
+        cmd = [argv[0], "exec", *pre, "resume", *flags, session_id, prompt]
     else:
         cmd = [argv[0], "--resume", session_id, *flags, "-p", prompt]
     return f"cd {shlex.quote(cwd)} && {shlex.join(cmd)}"
@@ -1399,7 +1470,16 @@ def fork_argv(argv: list[str], parent: str) -> list[str]:
         raise BusError("--fork-of needs the prompt as the command's last argument")
     if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z_-]{7,}", parent):
         raise BusError(f"--fork-of: {parent!r} does not look like a session id")
-    return [argv[0], argv[1], "fork", *rest[:-1], parent, rest[-1]]
+    exec_only = _carry_flags(CODEX_EXEC_ONLY, rest[:-1])
+    others, i = [], 0
+    while i < len(rest) - 1:  # the rest, in order, minus what moved before `fork`
+        takes = CODEX_EXEC_ONLY.get(rest[i].split("=", 1)[0])
+        if takes is None:
+            others.append(rest[i])
+            i += 1
+        else:
+            i += 1 if "=" in rest[i] else 1 + takes
+    return [argv[0], argv[1], *exec_only, "fork", *others, parent, rest[-1]]
 
 
 def spawn(root: Path, channel: str, agent: str, harness: str | None, argv: list[str],
@@ -1435,7 +1515,8 @@ def spawn(root: Path, channel: str, agent: str, harness: str | None, argv: list[
                            "`bus.py think` and `bus.py stream` itself")
         # Codex reads hook config from `-c` given after `exec`, not before it (verified 0.159.3).
         at = 2 if kind == "codex" and argv[1:2] in (["exec"], ["e"]) else 1
-        at += 1 if fork_of else 0  # after `exec fork`
+        if fork_of:  # after `exec [exec-only flags] fork`
+            at = argv.index("fork") + 1
         argv = [*argv[:at], *live_flags(kind), *argv[at:]]
     ch = _channel_dir(root, channel, create=True)
     spawn_dir = ch / "spawn"
@@ -1578,6 +1659,10 @@ def install_daemon_text(root: Path) -> str:
     """The commands that install and load the watch-wake job. Printed, never run:
     once loaded it runs every registered wake command on every channel under root."""
     agents = Path("~/Library/LaunchAgents").expanduser() / f"{DAEMON_LABEL}.plist"
+    for value in (str(root), sys.executable, str(Path(__file__).resolve()),
+                  os.environ.get("PATH", "")):
+        if "\n" in value or "\r" in value:
+            raise BusError(f"install-daemon: {value!r} contains a line break")
     domain = "gui/$(id -u)"
     return f"""# watch-wake as a launchd job, one per machine. Nothing below has run.
 # Once loaded it runs every registered wake command, on every channel under
@@ -1709,10 +1794,10 @@ def main(argv: list[str] | None = None) -> int:
                            help="read even while another watch holds this agent's lock (takes it over)")
     read_opts.add_argument("--from", dest="from_agents", action="append", metavar="AGENT",
                            help="wait until AGENT posts (repeatable), then return everything new, "
-                                "so nothing in between is skipped; with --peek/--after, a filter")
+                                "so nothing in between is skipped; on recv --peek/--after, a filter")
     read_opts.add_argument("--reply-to", type=int, metavar="SEQ",
                            help="wait until a reply to SEQ lands, then return everything new; "
-                                "with --peek/--after, a filter")
+                                "on recv --peek/--after, a filter")
 
     p = sub.add_parser("recv", parents=[common, read_opts],
                        help="new messages from others; advances your cursor")
@@ -1863,7 +1948,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--source", default="wake")
     p.add_argument("--forced", action="store_true")
 
-    args = parser.parse_args(argv)
+    words = sys.argv[1:] if argv is None else argv
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as stop:  # argparse exits 2 on bad usage; for ask, 2 means timeout
+        if stop.code == 2 and next((w for w in words if not w.startswith("-")), None) == "ask":
+            return 1
+        raise
     if args.command == "hook":  # identity comes from the hook's own cwd and env
         return stream.run_hook(args.every)
     try:

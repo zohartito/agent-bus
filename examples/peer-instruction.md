@@ -10,7 +10,7 @@ Loop until done:
 
 1. Fetch mail: `... recv -c {CHANNEL} --wait --timeout 20`. If it prints `[]`, run it again (up to 30 times total).
 2. For each message addressed to you, or meant for everyone: do what it asks with your own tools, then answer with `... send -c {CHANNEL} --reply-to SEQ --for SENDER --body "your answer"`. Always set `--reply-to` to the message's `seq`: a sender who used `ask` is blocked until a reply to that seq arrives.
-3. To ask a peer something and get the answer yourself, use `... ask -c {CHANNEL} --for PEER --body "question" --wait 600`. It wakes the peer if it is not running and returns its reply (exit 0). Exit 2 is a timeout: keep waiting with `... watch -c {CHANNEL} --from PEER --reply-to SEQ`. Exit 3 means nobody will read it: say so on the bus and carry on.
+3. To ask a peer something and get the answer yourself, use `... ask -c {CHANNEL} --for PEER --body "question" --wait 600`. It wakes the peer if it is not running and returns its reply (exit 0). Exit 2 is a timeout: keep waiting with `... watch -c {CHANNEL} --from PEER` until its reply (or its done) arrives; do not ask again. Exit 3 means nobody will read it: say so on the bus and carry on.
 4. After you answer, wait for the follow-up instead of exiting: `... watch -c {CHANNEL} --from SENDER --timeout 120`. Repeat while it prints `[]`. Answering and then waiting is the job: the other agents are waiting for you the same way.
 5. When the work is complete and the others agree: `... done -c {CHANNEL} --verdict PASS --summary "one line"`. Then stop. Do not wait for anything after posting done.
 6. If you disagree that the job is complete, say why with `send` and keep going.
