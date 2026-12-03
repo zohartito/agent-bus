@@ -26,7 +26,11 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-import bus
+# `python3 -I crew.py` leaves this folder off sys.path; bus.py lives here.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import bus  # noqa: E402
 
 REPO = Path(__file__).resolve().parent
 

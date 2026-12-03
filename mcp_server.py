@@ -12,12 +12,21 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
 
-import bus
-import stream
+# `python3 -I mcp_server.py` leaves this folder off sys.path; bus.py and stream.py live here.
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
-SERVER_INFO = {"name": "agent-bus", "version": "0.1.0"}
-DEFAULT_TIMEOUT = 25.0  # keep MCP waits short; poll again instead
+import bus  # noqa: E402
+import stream  # noqa: E402
+
+SERVER_INFO = {"name": "agent-bus", "version": "0.2.0"}
+# MCP clients time tool calls out (Codex: 60 s by default), so one call waits at most this
+# long by default. A longer wait is a loop: call bus_recv(wait=true) again until the reply.
+DEFAULT_TIMEOUT = 25.0
+_notes: list[str] = []  # warnings for the model, sent as extra text after the result
 
 TOOLS = [
     {
@@ -41,8 +50,38 @@ TOOLS = [
                 "refs": {"type": "array", "items": {"type": "string"},
                          "description": "Files to pin by content hash: 'path' or 'path@sha256'. "
                                         "Use absolute paths. bus_verify_refs reports drift later."},
+                "reply_to": {"type": "integer",
+                             "description": "The seq of the message this answers. Always set it "
+                                            "when answering a question: the asker waits on it."},
             },
             "required": ["body"],
+        },
+    },
+    {
+        "name": "bus_ask",
+        "description": "Ask one agent and wait for its answer: sends the message (kind question by "
+                       "default) to `for`, wakes that agent if it is not live, then blocks until it "
+                       "replies (a message from it with reply_to = this seq, or addressed back to "
+                       "you), up to wait_s. status: reply, timeout, unreachable (sent, but nobody "
+                       "will read it: no live watch and no wake), or done (it posted done). On "
+                       "timeout keep waiting with bus_recv(from=[agent], reply_to=seq, wait=true) "
+                       "in a loop; do not ask again. Never moves your cursor.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "for": {"type": "string", "description": "The agent that must answer."},
+                "body": {"type": "string", "description": "The question."},
+                "kind": {"type": "string", "enum": list(bus.SEND_KINDS),
+                         "description": "Default 'question'."},
+                "reply_to": {"type": "integer",
+                             "description": "The seq this message itself answers, if any."},
+                "wait_s": {"type": "number",
+                           "description": f"Seconds to wait (default {DEFAULT_TIMEOUT:g}). "
+                                          "Keep it under your client's tool timeout."},
+                "refs": {"type": "array", "items": {"type": "string"}},
+                "channel": {"type": "string"},
+            },
+            "required": ["for", "body"],
         },
     },
     {
@@ -56,7 +95,9 @@ TOOLS = [
                 "wait": {"type": "boolean",
                          "description": "Block until a message arrives or timeout_s elapses."},
                 "timeout_s": {"type": "number",
-                              "description": "Wait limit in seconds (default 25). Keep short; call again."},
+                              "description": "Wait limit in seconds (default 25). Keep it under "
+                                             "your client's tool timeout; to wait minutes, call "
+                                             "again in a loop."},
                 "peek": {"type": "boolean", "description": "Read without advancing the cursor."},
                 "include_own": {"type": "boolean", "description": "Also return your own messages."},
                 "after": {"type": "integer",
@@ -65,6 +106,13 @@ TOOLS = [
                          "description": "Only these kinds. A filtered read never moves your cursor."},
                 "force": {"type": "boolean",
                           "description": "Read even while another watch holds your lock (takes it over)."},
+                "from": {"type": "array", "items": {"type": "string"},
+                         "description": "With wait: keep waiting until one of these agents posts, "
+                                        "then return everything new (nothing is skipped). With "
+                                        "peek/after: only their messages."},
+                "reply_to": {"type": "integer",
+                             "description": "With wait: keep waiting until a reply to this seq "
+                                            "lands, then return everything new."},
             },
         },
     },
@@ -194,6 +242,19 @@ def _channel(arguments: dict) -> str:
     return arguments.get("channel") or os.environ.get("AGENT_BUS_CHANNEL") or bus.DEFAULT_CHANNEL
 
 
+def _int_or_none(value):
+    return None if value is None else int(value)
+
+
+def _reach_notes(result: dict) -> None:
+    for r in result.get("reach", []):
+        if r["state"] == "unreachable":
+            _notes.append(f"warning: {r['agent']} is unreachable ({r['reason']}); nobody will "
+                          "read this until it polls")
+    if result.get("identity_warning"):
+        _notes.append(f"warning: {result['identity_warning']['message']}")
+
+
 def call_tool(name: str, arguments: dict):
     root = bus.resolve_root()
     if name == "bus_send":
@@ -201,21 +262,47 @@ def call_tool(name: str, arguments: dict):
         kind = arguments.get("kind") or "message"
         if kind not in bus.SEND_KINDS:  # done and phase go through bus_done
             raise bus.BusError(f"kind must be one of {bus.SEND_KINDS}")
-        return bus.send(root, _channel(arguments), agent, harness, arguments.get("body", ""),
-                        kind=kind, wake=bool(arguments.get("wake", False)),
-                        for_agent=arguments.get("for") or None, refs=arguments.get("refs") or None)
+        result = bus.send(root, _channel(arguments), agent, harness, arguments.get("body", ""),
+                          kind=kind, wake=bool(arguments.get("wake", False)),
+                          for_agent=arguments.get("for") or None,
+                          refs=arguments.get("refs") or None,
+                          reply_to=_int_or_none(arguments.get("reply_to")),
+                          session=bus.session_key())
+        _reach_notes(result)
+        return result
+    if name == "bus_ask":
+        agent, harness = _identity()
+        result = bus.ask(root, _channel(arguments), agent, harness, arguments.get("for") or "",
+                         arguments.get("body", ""), kind=arguments.get("kind") or "question",
+                         reply_to=_int_or_none(arguments.get("reply_to")),
+                         wait=float(arguments.get("wait_s", DEFAULT_TIMEOUT)),
+                         refs=arguments.get("refs") or None, session=bus.session_key())
+        _reach_notes(dict(result, reach=[result["reach"]]))
+        if result["status"] == "timeout":
+            _notes.append(f"no reply yet: keep waiting with bus_recv(from=[\"{result['for']}\"], "
+                          f"reply_to={result['seq']}, wait=true); do not ask again")
+        return result
     if name == "bus_recv":
-        agent, _ = _identity()
+        agent, harness = _identity()
         after = arguments.get("after")
         kinds = arguments.get("kind")
+        senders = arguments.get("from")
+        peek = bool(arguments.get("peek", False))
+        if not peek and after is None and not kinds:  # an acking read speaks as agent
+            warning = bus.touch_identity(root, _channel(arguments), agent, harness,
+                                         bus.session_key())
+            if warning:
+                _notes.append(f"warning: {warning['message']}")
         return bus.recv(root, _channel(arguments), agent,
                         wait=bool(arguments.get("wait", False)),
                         timeout=float(arguments.get("timeout_s", DEFAULT_TIMEOUT)),
-                        peek=bool(arguments.get("peek", False)),
+                        peek=peek,
                         include_own=bool(arguments.get("include_own", False)),
                         after=None if after is None else int(after),
                         kinds=[kinds] if isinstance(kinds, str) else kinds,
-                        force=bool(arguments.get("force", False)))
+                        force=bool(arguments.get("force", False)),
+                        from_agents=[senders] if isinstance(senders, str) else senders,
+                        reply_to=_int_or_none(arguments.get("reply_to")))
     if name == "bus_done":
         agent, harness = _identity()
         return bus.post_done(root, _channel(arguments), agent, harness,
@@ -277,10 +364,12 @@ def handle(msg: dict) -> None:
         _reply(msg_id, {"tools": TOOLS})
     elif method == "tools/call":
         params = msg.get("params") or {}
+        _notes.clear()
         try:
             result = call_tool(params.get("name", ""), params.get("arguments") or {})
-            _reply(msg_id, {"content": [{"type": "text", "text": json.dumps(result, indent=2)}],
-                            "isError": False})
+            content = [{"type": "text", "text": json.dumps(result, indent=2)}]
+            content += [{"type": "text", "text": note} for note in _notes]
+            _reply(msg_id, {"content": content, "isError": False})
         except bus.BusError as err:
             _reply(msg_id, {"content": [{"type": "text", "text": f"error: {err}"}],
                             "isError": True})
