@@ -75,7 +75,7 @@ ASK_EXIT = {"reply": 0, "timeout": 2, "unreachable": 3, "done": 4}
 # Which harness session is speaking: env var -> prefix of the session key.
 SESSION_ENVS = (("AGENT_BUS_SESSION", ""), ("CLAUDE_CODE_SESSION_ID", "claude:"),
                 ("CODEX_THREAD_ID", "codex:"))
-DAEMON_LABEL = "com.zohar.agent-bus.watch-wake"
+DAEMON_LABEL = "local.agent-bus.watch-wake"
 NO_NOTIFY_HOOK = "no notify hook registered"
 WAKE_ARGV_ENV = "AGENT_BUS_WAKE_ARGV"
 CONFIG_NAME = ".agent-bus.toml"

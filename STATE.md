@@ -5,7 +5,7 @@ A local mailbox where any coding agent (Claude Code, Codex CLI/Desktop, T3 threa
 
 ## In progress
 - ZOH-520: conversations that wake and wait. Branch `fix/conversation-wake-wait`, not pushed. Code, tests, docs, live proofs and an independent Codex review (19 findings, fixed with tests) are done; waiting on Zohar to review and merge the branch.
-- Needs Zohar: ZOH-521 (load the watch-wake launchd job or not), ZOH-522 (apply the claude-chrome resume-and-wait wake on encino-ds920-recovery).
+- Needs Zohar: ZOH-521 (load the watch-wake launchd job or not), ZOH-522 (apply the claude-chrome resume-and-wait wake on the live recovery channel).
 - Backlog: ZOH-523 (codex spawn wake fails once Desktop holds the thread), ZOH-25 (recovered).
 
 ## Decisions and why
@@ -21,6 +21,6 @@ A local mailbox where any coding agent (Claude Code, Codex CLI/Desktop, T3 threa
 - Live: `docs/proof-three-way.md` (channel `bus-selftest-20261203`, VERDICT PASS; Desktop channel `bus-selftest-20261203-desktop`).
 
 ## Gotchas
-- This checkout is also what `encino-ds920-recovery` runs (`bus.py` and `mcp_server.py` paths). Switching branches here changes the live channel's code.
+- This checkout is also what a live recovery channel runs (`bus.py` and `mcp_server.py` paths). Switching branches here changes the live channel's code.
 - The safety hook blocks shell lines that build an interpreter command dynamically or run `$(...)` inside a heredoc. Put such steps in a script file.
 - A Codex thread open in Desktop refuses `codex exec resume` ("active writer").

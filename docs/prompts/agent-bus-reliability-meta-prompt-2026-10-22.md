@@ -1,6 +1,6 @@
 # Agent-bus reliability and AI usability — implementation brief
 
-You are working in `/Users/zohartito/projects/agent-bus`. The owner wants agent-bus to be exceptionally reliable and easy for AI agents to use across different harnesses. This brief comes from a real, sustained Codex–Claude Code Opus5.5 product audit, not a hypothetical feature list.
+You are working in `~/projects/agent-bus`. The owner wants agent-bus to be exceptionally reliable and easy for AI agents to use across different harnesses. This brief comes from a real, sustained Codex–Claude Code Opus5.5 product audit, not a hypothetical feature list.
 
 Your task is to investigate the existing implementation, reproduce actual problems, make focused improvements, and prove that the protocol still works under failures and concurrency. Finish with reviewable code, tests, updated usage instructions, and a clear account of what remains unsupported. Do not stop after a plan or merely reword the README. Do not add features because they sound impressive.
 
@@ -20,10 +20,10 @@ Preserve the product’s strengths: a small local mailbox, transparent files, st
 ## Real evidence to inspect
 
 Project report:
-`/Users/zohartito/projects/_worktrees/local-llm-radar-trust-audit-20261022/docs/audits/agent-bus-feedback-2026-10-22.md`
+`~/projects/_worktrees/local-llm-radar-trust-audit-20261022/docs/audits/agent-bus-feedback-2026-10-22.md`
 
 Completed first-round channel:
-`/Users/zohartito/.agent-bus/radar-trust-20261022/`
+`~/.agent-bus/radar-trust-20261022/`
 
 Read message records, spawn manifest, cursor/status/phase/verdict metadata as needed. Do not dump unrelated logs, credentials, environment variables, or private reasoning. The useful evidence is public progress, tool operation summaries, task messages, and lifecycle metadata.
 
