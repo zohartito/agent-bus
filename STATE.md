@@ -1,11 +1,12 @@
-# agent-bus state (rewritten 2026-12-03)
+# agent-bus state (rewritten 2026-12-06)
 
 ## Goal
 A local mailbox where any coding agent (Claude Code, Codex CLI/Desktop, T3 threads) can ask another and get the answer itself, and every agent waits for the replies it is owed. No human relaying.
 
 ## In progress
-- ZOH-520: conversations that wake and wait. PR #9 (`fix/conversation-wake-wait` into `main`): main merged in, CI green, independent Codex review fixed, review bot's stream.py finding fixed. Waiting on Zohar to merge.
-- Needs Zohar: ZOH-521 (load the watch-wake launchd job or not), ZOH-522 (apply the claude-chrome resume-and-wait wake on the live recovery channel).
+- ZOH-520 (conversations that wake and wait) shipped: PR #9 squash-merged into `main` on 2026-12-06, CI green, independent Codex review and the review bot's stream.py finding fixed.
+- ZOH-522 done: the claude-chrome resume-and-wait wake is live on the recovery channel and has answered real asks since.
+- Held by Zohar: ZOH-521 (load the watch-wake launchd job or not), revisit after PR #9.
 - Backlog: ZOH-523 (codex spawn wake fails once Desktop holds the thread), ZOH-25 (recovered).
 
 ## Decisions and why
