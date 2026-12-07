@@ -126,6 +126,9 @@ SECRET_PATTERNS = (
     ("slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b")),
     ("private key block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.")),
+    # <8-10 digit bot id>:<35-char secret>, bare or inside a Bot API URL (/bot<token>/).
+    ("telegram bot token", re.compile(
+        r"(?:(?<=bot)|(?<![A-Za-z0-9_]))\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])")),
 )
 
 
