@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import random
 import shlex
 import signal
 import subprocess
@@ -13,6 +14,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -76,6 +78,80 @@ class SendTests(BusCase):
             self.send("alpha", "-----BEGIN RSA PRIVATE KEY-----")
         rec = self.send("alpha", f"use {token} please", allow_secret_like=True)
         self.assertEqual(rec["seq"], 1)
+
+
+def telegram_canary() -> str:
+    """A freshly generated, inert value shaped like a Telegram bot token."""
+    return f"{random.randint(10**8, 10**10 - 1)}:AA{uuid.uuid4().hex[:16]}-{uuid.uuid4().hex[:16]}"
+
+
+class TelegramTokenTests(BusCase):
+    def setUp(self):
+        super().setUp()
+        self.token = telegram_canary()
+        self.url = f"https://api.telegram.org/bot{self.token}/sendMessage"
+
+    def assert_refused(self, call, channel_created=False):
+        with self.assertRaises(bus.BusError) as ctx:
+            call()
+        self.assertIn("telegram bot token", str(ctx.exception))
+        self.assertNotIn(self.token.split(":")[1], str(ctx.exception))
+        if not channel_created:
+            self.assertFalse((self.root / "ch").exists(), "nothing persisted before the refusal")
+        files = [p for p in self.root.rglob("*") if p.is_file()]
+        self.assertEqual([p for p in files if p.suffix == ".json"], [])
+        for path in files:
+            self.assertNotIn(self.token.split(":")[1].encode(), path.read_bytes())
+
+    def test_raw_token_and_bot_api_url_are_refused_on_send(self):
+        self.assert_refused(lambda: self.send("alpha", f"token is {self.token}"))
+        self.assert_refused(lambda: self.send("alpha", f"curl -d text=hi {self.url}"))
+
+    def test_override_still_sends(self):
+        rec = self.send("alpha", f"fixture {self.token}", allow_secret_like=True)
+        self.assertEqual(rec["seq"], 1)
+
+    def test_mcp_bus_send_refuses(self):
+        import mcp_server
+        env = dict(AGENT_BUS_DIR=str(self.root), AGENT_BUS_AGENT="mcp-a",
+                   AGENT_BUS_HARNESS="mcp-h", AGENT_BUS_CHANNEL="ch")
+        with mock.patch.dict(os.environ, env):
+            self.assert_refused(lambda: mcp_server.call_tool("bus_send", {"body": self.url}))
+
+    def test_wake_and_notify_hooks_refuse(self):
+        # Hooks open the channel first (to check for a pasted command) but record nothing.
+        self.assert_refused(lambda: bus.register_wake(
+            self.root, "ch", "beta", "h", f"curl -s {self.url}"), channel_created=True)
+        self.assert_refused(lambda: bus.register_wake(
+            self.root, "ch", "beta", "h", ["curl", "-s", self.url]), channel_created=True)
+        self.assert_refused(lambda: bus.register_notify(
+            self.root, "ch", "zohar", "human", f"notify --token {self.token}"),
+            channel_created=True)
+        self.assertEqual(bus.list_wakes(self.root, "ch"), [])
+
+    def test_spawn_refuses_before_launch(self):
+        with mock.patch.object(bus.subprocess, "Popen") as popen:
+            self.assert_refused(lambda: bus.spawn(
+                self.root, "ch", "codex", None, ["codex", "exec", f"post to {self.url}"]))
+        popen.assert_not_called()
+
+    def test_benign_numbers_and_near_misses_pass(self):
+        secret = self.token.split(":")[1]
+        benign = [
+            "chat 123456789 at 1764720000 and seq 00000042",
+            "ts 2026-12-03T12:34:56.789Z", "see bus.py:1234:56 and C:\\Users\\me\\x.py:12",
+            "ip ::1 and 10.0.0.1:8080", f"commit 12345678:{uuid.uuid4().hex}",
+            f"1234567:{secret}",            # bot id too short
+            f"12345678901:{secret}",        # bot id too long
+            f"123456789:{secret[:-1]}",     # secret too short
+            f"123456789:{secret}x",         # secret too long
+            f"123456789:{secret[:20]}.{secret[21:]}",  # character outside the alphabet
+        ]
+        for text in benign:
+            self.assertIsNone(bus.secret_like(text), text)
+            self.assertEqual(self.send("alpha", text)["body"], text)
+        self.assertEqual(bus.secret_like("ghp_" + "a" * 36), "github token")
+        self.assertEqual(bus.secret_like("sk-" + "a" * 30), "api key")
 
 
 class RecvTests(BusCase):
