@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {"matcher": "*", "hooks": [{"type": "command", "command": "python3 ~/projects/agent-bus/bus.py hook", "timeout": 10}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "python3 ~/projects/agent-bus/bus.py hook", "timeout": 10}]}
+    ]
+  }
+}

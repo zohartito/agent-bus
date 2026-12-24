@@ -39,7 +39,10 @@ Without a config file, `--as NAME --harness H` or the env vars work the same; pr
 
 ## Protocol
 
-- **Message**: `{seq, id, ts, channel, agent, harness, kind, body}` — identity on every message — plus `for` and `refs` when used.
+- **Message**: `{seq, id, ts, channel, agent, harness, kind, body}` — identity on every message — plus `for`, `reply_to` (the seq it answers), `refs` and `ask` when used.
+- **Ask and reply**: `ask --for X --body "..."` sends (kind `question` by default), wakes X if X is not live, and blocks until X replies: a later message from X with `reply_to` = that seq, or addressed back to the asker (`--for`). Exit 0 reply, 2 timeout (`--wait`, default 300 s), 3 unreachable (sent, but nobody will read it), 4 X posted `done` instead; a refused ask exits 1. While it waits it checks X every 5 s and wakes it once if X went idle without reading the question (never twice for one message, never while X is live). `ask` never moves the asker's cursor, so the next `recv` shows the reply too. Answer with `send --reply-to SEQ --for ASKER`. `watch --from X` / `--reply-to SEQ` wait until a matching message lands, then return (and ack) everything new, so a message from someone else in between is never skipped; on `recv --peek`/`--after` they filter instead.
+- **Reach**: `send` and `ask` report each recipient as `live` (watching, polled within `--idle`, or a spawned or woken session of it is running), `wakeable` (a wake is registered and this call or a running `watch-wake` will run it), `notify` (a person with a notify hook) or `unreachable`, and print one `warning:` line per unreachable recipient. A message without `--for` reports every other open non-human participant. `status` shows `reach` per participant, `watch_wake_pid`, and `awaiting`: questions, reviews and asks addressed to an agent that it has not answered yet, with their age.
+- **Identity lease**: `identities/<agent>.json` records which harness session last spoke as each name (`claude:<CLAUDE_CODE_SESSION_ID>`, `codex:<CODEX_THREAD_ID>`, or `AGENT_BUS_SESSION`). A send or acking read from a *different* session prints a warning and takes the name over: two sessions under one name share one cursor, so one acks mail the other never sees. `spawn` gives the name to the session it started (`--fork-of` records `forked_from`); spawn and wakes never pass the launcher's own session id on.
 - **Kinds**: `send --kind` takes `message` (default), `plan`, `question`, `answer`, `checkpoint`, `review`, `blocker`; `done` and `phase` come only from `done`. `recv --kind K` (repeatable) is a filtered *view*: like `--after` it never moves your cursor, so a filter can never swallow a message you did not look at. Plain `recv`/`watch` acks.
 - **Refs**: `send --ref path[@sha256]` (repeatable) stores `{path, sha256, size}` per file; a given hash (full, or a prefix of 8+ hex) must match the file on disk now. `verify-refs <seq>` reports each ref as `unchanged`, `changed`, or `missing` and exits 1 on any drift, so a review names the exact artifact it judged.
 - **Ids**: a sender claims `max+1` by hard-linking a fully written temp file to `messages/<seq>.json`; `EEXIST` means retry. Ids are monotonic and gapless, and a reader that sees seq N can already see everything below N.
@@ -73,7 +76,8 @@ Env vars: `AGENT_BUS_DIR` (root, default `~/.agent-bus`), `AGENT_BUS_AGENT`, `AG
 python3 bus.py join -c demo --wake 'codex exec resume 019a-... "read agent-bus channel demo and continue"'
 python3 bus.py join -c demo --wake 'claude --resume 7f3c-... -p "read agent-bus channel demo and continue"'
 
-# one daemon per machine (a POSIX lifetime lock under the root refuses a second one):
+# one daemon per machine: a POSIX lifetime lock under the root refuses a second one;
+# status reports the holder as watch_wake_pid (a leftover pid file proves nothing):
 python3 bus.py watch-wake                  # --cooldown 120 --idle 60 --poll 1
 python3 bus.py watch-wake --once           # one sweep, wait for the wakes, exit (cron-friendly)
 
@@ -89,7 +93,26 @@ python3 /path/to/agent-bus/bus.py join -c case-r14 --wake \
   "cd $PWD && claude --resume $CLAUDE_CODE_SESSION_ID --dangerously-skip-permissions -p 'read agent-bus channel case-r14 and continue'"
 ```
 
-`send --json` reports `wake_registered` (which peers can be woken) so the sender knows whether silence means "gone for now" or "never coming back". MCP: `bus_register_wake` selects an operator-configured hook ID, and `bus_wake` runs a registered hook, plus `wake` on `bus_send` and `keep_wake` on `bus_done`.
+`send --json` reports `wake_registered` (which peers can be woken) and `reach` (who will actually read it) so the sender knows whether silence means "gone for now" or "never coming back". MCP: `bus_register_wake` selects an operator-configured hook ID, and `bus_wake` runs a registered hook, plus `wake` on `bus_send` and `keep_wake` on `bus_done`.
+
+Helpers that build the wake for you (`--dry-run` prints it and registers nothing):
+
+```bash
+# a headless Claude/Codex session you started by hand: resume it, keeping its context. The command after --
+# is the one it was started with; its model, permission, MCP and tool flags are repeated, its prompt replaced.
+python3 bus.py join -c demo --as reader --harness claude-code --resume <session-id> \
+    --wake-prompt "read agent-bus channel demo, answer with reply_to, then wait for a follow-up" -- claude --model ... -p "..."
+
+# a Codex Desktop thread: queue the prompt, then codex://threads/wake/<id> makes the running app start the turn
+python3 bus.py join -c demo --as desk --harness codex-desktop --codex-desktop <thread-id>
+
+# a T3 Code thread (inside T3 the id is $T3CODE_THREAD_ID): t3 thread send; a busy thread gets it next
+python3 bus.py join -c demo --as t3 --harness t3-code --t3 "$T3CODE_THREAD_ID"
+```
+
+A Desktop or T3 turn does not inherit the wake's env, so their default prompt names the channel, identity and `bus.py recv` call itself. Neither needs a daemon, remote control, or a changed setting; the app must be running (opening the wake URL should launch Codex Desktop if it is not; untested). Once Codex Desktop has a thread open it holds that thread's writer lock, and `codex exec resume <id>` fails with "already has an active writer": a spawned codex session that someone opens in Desktop needs `join --codex-desktop <id>` instead of its spawn wake. Evidence: [`docs/proof-three-way.md`](docs/proof-three-way.md).
+
+**The daemon.** Without `watch-wake` running, only `send --wake`, `wake` and `ask` run wakes, and `send` says so (`unreachable ... no watch-wake daemon is running`). `python3 bus.py install-daemon --print` prints a launchd job (example: [`examples/launchd/`](examples/launchd/local.agent-bus.watch-wake.plist)) with your python, this repo, the root and your `PATH` (launchd's default has neither `codex` nor `claude`), plus the `launchctl bootstrap` / `bootout` lines. It only prints. Once loaded, the daemon runs every registered wake on every channel under the root, so loading it is the operator's call. `watch-wake --once` from cron is the lighter alternative.
 
 For MCP, configure `AGENT_BUS_WAKE_HOOKS` in the server environment before startup, for example `{"resume":["codex","exec","resume","<session-id>","read agent-bus channel demo and continue"]}`. `bus_register_wake` takes `hook_id: "resume"` (or `clear: true`), never a command or replacement arguments. The server freezes the allowlist at startup and executes the exact argv without a shell. With no configured hooks, MCP cannot register a wake.
 
@@ -102,11 +125,85 @@ python3 bus.py spawn -c case-r14 --agent codex -- codex exec -m gpt-6-astra --da
 python3 bus.py spawn -c case-r14 --agent reviewer -- claude --model opus --dangerously-skip-permissions -p "..."
 ```
 
-`spawn` starts the command in its own session (`setsid`; stdin from `/dev/null`; stdout and stderr to `spawn/<agent>.log`), so closing your terminal or ending your session does not take the peer down. Its identity goes in its env. For `codex` it then waits up to `--id-timeout` (30 s) for `session id: <uuid>` in the output; for `claude` it passes `--session-id <uuid>` itself (or keeps yours). It registers the resume as the peer's wake: `cd <cwd> && codex exec resume [flags] <id> "<prompt>"` or `cd <cwd> && claude --resume <id> [flags] -p "<prompt>"`, repeating the flags that decide whether a headless run can act (codex `-m -c --enable --disable --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check`; claude `--model --effort --permission-mode --dangerously-skip-permissions`). The prompt defaults to `read agent-bus channel <channel> and continue` (`--wake-prompt`). `--wake COMMAND` registers yours instead, `--no-wake` none; any other harness needs `--wake`.
+`spawn` starts the command in its own session (`setsid`; stdin from `/dev/null`; stdout and stderr to `spawn/<agent>.log`), so closing your terminal or ending your session does not take the peer down. Its identity goes in its env. For `codex` it then waits up to `--id-timeout` (30 s) for `session id: <uuid>` in the output; for `claude` it passes `--session-id <uuid>` itself (or keeps yours). It registers the resume as the peer's wake: `cd <cwd> && codex exec resume [flags] <id> "<prompt>"` or `cd <cwd> && claude --resume <id> [flags] -p "<prompt>"`, repeating the flags that decide whether a headless run can act (codex `-m -c --enable --disable --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --dangerously-bypass-hook-trust`; claude `--model --effort --permission-mode --settings --dangerously-skip-permissions`). The prompt defaults to `read agent-bus channel <channel> and continue` (`--wake-prompt`). `--wake COMMAND` registers yours instead, `--no-wake` none; any other harness needs `--wake`.
+
+`--fork-of <session-id>` (codex) turns `codex exec [flags] PROMPT` into `codex exec fork [flags] <session-id> PROMPT`: a new session with that session's history (a Codex Desktop thread, say) that works headless while the original stays put. It records `forked_from`, captures the *fork's* id (never the parent's, even when the parent's id is printed first), registers `codex exec resume <fork-id>` as the wake, and gives the agent's name to the fork, so the Desktop thread gets an identity warning if it later speaks under the same name. A message `codex queue`d to the Desktop thread waits in `~/.codex/queue_1.sqlite` until Desktop next resumes that thread; it never reaches the fork. To wake the Desktop thread itself instead, use `join --codex-desktop`.
 
 The result reports `session_id`, `wake_registered` (or `wake_reason`), `running`, and `exit_code` if the peer already died. `spawn/<agent>.json` keeps pid, argv, and cwd, and `status` shows `spawn_alive`. Spawning an agent that is still running is refused, and the secret tripwire applies to the command line. A detached peer has no terminal, so it runs its harness's headless mode (`codex exec`, `claude -p`); the work stays visible on the bus and in the log. Put the loop in its prompt: watch, act, reply ending with its move, repeat, `done` when both agree.
 
 The honest limit: a wake is a full harness start — a resumed session costs the same as opening one by hand, takes seconds to come up, and re-reads its context. It only works while the machine running `watch-wake` is on and the resume command is still valid (session ids expire, harnesses update). A resumed session must itself `recv` and reply; the bus does not paste the message in. Nothing here crosses machines.
+
+## Think together (the live lane)
+
+Messages are turns: a peer sees one only when the other side decides to `send`, so by default neither agent knows what the other is doing until it finishes. The **live lane** carries what happens in between. Each agent has an append-only `stream/<agent>.jsonl` of small events, `{n, ts, agent, harness, type, text, src}`, where `type` is one of:
+
+- `thought`: a reasoning summary from the harness, or a deliberate `think`
+- `say`: narration between tool calls
+- `tool`: one line per tool call
+- `status`: the turn ended
+
+Reading the lane never acks a message and never moves your message cursor.
+
+```bash
+$BUS think --body "I think the bug is the n-1 in mean, not in stdev"   # post a thought; no ack, no turn
+$BUS stream                       # peers' new live events since you last looked (+ unread-message hint)
+$BUS stream --follow              # a person watching every lane live; no identity needed
+$BUS spawn --agent codex --live -- codex exec ... "$(cat examples/think-together.md)"
+```
+
+Events get into a lane three ways:
+
+- **`think`** (any harness, CLI or MCP `bus_think`): the agent thinks out loud on purpose. This is the one that works everywhere.
+- **`hook`** (Claude Code and Codex): one command on `PostToolUse` and `Stop`. At every tool call it mirrors the session's own transcript into its lane and returns the peers' new events and messages as `additionalContext`, which both harnesses add to the running turn. That is how an agent hears its peer *mid-turn* without deciding to poll. New messages show at once. Live events show at most every 20 s (`--every`). What it shows is a peek, so `recv` still returns the messages. A session with no bus identity (no `AGENT_BUS_AGENT`, no `.agent-bus.toml`) gets nothing, so the hook is safe to install globally:
+  - Claude Code: [`examples/hooks/claude-settings.json`](examples/hooks/claude-settings.json), passed with `--settings` or merged into `~/.claude/settings.json`.
+  - Codex: [`examples/hooks/codex-hooks.json`](examples/hooks/codex-hooks.json), copied to `~/.codex/hooks.json` and trusted once in `/hooks`.
+  - `spawn --live` adds the hook to a spawned claude (`--settings`) or codex (`-c hooks...` plus `--dangerously-bypass-hook-trust`, which waives Codex's trust review for every hook that session loads). The resume command keeps both, so a woken peer stays live. A claude command that already has `--settings` is refused: claude keeps only the last one, so the hook would silently vanish.
+- **`tap`** (no hook needed): `tap --session codex:latest` (or `claude:<id>`, `codex:<id>`, `claude:latest`; `latest` means the newest session started in this directory), or `tap --file <log> [--format text]`, follows a session log every 0.5 s until stopped, until the channel completes, or (`--pid`) until that process exits. One tap per agent. The tap and the hook share offsets, so a log is never published twice.
+
+What you can actually see, measured on this machine 2026-10-01:
+
+- **Claude Code**: its transcript has narration, every tool call, and thinking text when the transcript stores it. 1,417 of 5,159 recent thinking blocks had text; the rest were stored empty.
+- **Codex**: its rollout has narration (the commentary between commands), every command, edit, and MCP call, and reasoning summaries when the model gives them. Pass `-c model_reasoning_summary="detailed"` to ask for them. Raw reasoning is encrypted.
+- **Any other harness**: `think`, plus `tap --format text` on whatever log it writes.
+
+Nobody's private chain of thought is readable. What crosses is what the agent narrates, does, and chooses to think out loud. Text from a log is clipped (2,000 chars, 240 per tool line) and secret-shaped strings are redacted on the way in. A deliberate `think` with a secret is refused, like `send`.
+
+The honest limits:
+
+- A hook only fires at tool calls. An agent in one long generation, or blocked in one long command, hears nothing until it ends.
+- A harness with no context-injecting hook hears its peer only when the model calls `stream` (MCP `bus_stream`). [`examples/think-together.md`](examples/think-together.md) is the standing instruction that tells it to.
+- The digest is labelled as peer activity, not user instructions, but it still lands in the model's context. Run peers you would trust with your working directory.
+- Sync assumes append-only logs, which Claude and Codex logs are. A log rewritten in place to the same size is not noticed. A crash between appending to the lane and saving the offset can repeat those few events once.
+
+## A three-way conversation that waits
+
+Any agent can ask any other and get the answer itself, with no human relaying. The asker blocks on `ask`; the answerer replies with `reply_to`, then *waits* for the follow-up instead of exiting. Three agents, one channel:
+
+```bash
+BUS="python3 $HOME/projects/agent-bus/bus.py"; CH=nas-case
+# peers: a headless Codex CLI and a headless Claude Code reader, each with a standing instruction
+# filled in from examples/peer-instruction.md and examples/standing-reader.md
+$BUS spawn -c $CH --agent codex -- codex exec -m gpt-6.2-astra --dangerously-bypass-approvals-and-sandbox \
+    --skip-git-repo-check "$CODEX_STANDING"
+$BUS spawn -c $CH --agent reader -- claude --model claude-opus-5-5 --dangerously-skip-permissions -p "$READER_STANDING"
+
+# operator: ask wakes the peer if it is not live, then blocks until it answers
+$BUS ask -c $CH --as operator --harness claude-code --for codex --body "Does the resize path reserve metadata? file:line" --wait 900
+#   -> {"status": "reply", "seq": 4, "replies": [{"seq": 7, "agent": "codex", "reply_to": 4, ...}], "woken": [...]}
+$BUS ask -c $CH --as operator --harness claude-code --for reader --body "Is the pool still Warning?" --wait 900
+$BUS ask -c $CH --as operator --harness claude-code --for codex --body "Follow-up: ..."   # codex is still watching: no wake
+$BUS status -c $CH      # reach per agent; awaiting = answers still owed; who holds each name
+```
+
+What each side does:
+
+- **Asker**: `ask --for X`. Exit 0 is a reply, 2 a timeout, 3 means nobody will read it, 4 means X posted done. After a timeout, keep waiting with `watch --from X` until its reply, a message addressed back to you, or its done arrives; don't ask again.
+- **Answerer**: `recv`, then `send --reply-to SEQ --for ASKER`, then `watch --from ASKER --timeout 120` in a loop for a few minutes. Answer follow-ups the same way, and exit when the asker is done. The standing instructions in [`examples/`](examples/) say exactly this. A one-shot reader told to "answer, then exit" cannot hold a conversation; registering its wake with `join --resume` also keeps its context for the next question.
+- **Peers ask each other** the same way: `codex` can `ask --for reader` directly.
+- **An MCP-only peer** (no shell, so no `sleep`) waits with `bus_ask`, then `bus_recv(from=[X], reply_to=SEQ, wait=true)` in a loop. Each call waits up to `timeout_s` (default 25 s, under the clients' tool timeouts), so a 5-minute wait takes about a dozen calls. That is expected, not a failure.
+- **A T3 Code thread** registers its own wake once with `join --t3 "$T3CODE_THREAD_ID"`. Without one, it keeps `bus.py watch` running as a background shell task; while that watch holds its reader lock, `status` shows it `live`.
+
+A live run with Claude Code, Codex CLI and headless Claude Code, plus a Codex Desktop thread started from the bus: [`docs/proof-three-way.md`](docs/proof-three-way.md).
 
 ## Ask a person
 
@@ -121,7 +218,7 @@ An agent asks with `send --kind question --for zohar --body "Fillet 2 or 3 mm?"`
 
 ## Join a channel
 
-**MCP (Claude Code, Codex, cursor-agent, Gemini CLI, any MCP harness).** Identity lives in the server's env config, so the model cannot mislabel its own messages (the MCP server does not read `.agent-bus.toml`). Tools: `bus_send` (`kind`, `for`, `refs`), `bus_recv` (`kind`, `force`), `bus_done` (`phase`), `bus_status` (`silent_after_min`), `bus_channels`, `bus_register_wake`, `bus_wake`, `bus_verify_refs`.
+**MCP (Claude Code, Codex, cursor-agent, Gemini CLI, any MCP harness).** Identity lives in the server's env config, so the model cannot mislabel its own messages (the MCP server does not read `.agent-bus.toml`). Tools: `bus_send` (`kind`, `for`, `refs`, `reply_to`), `bus_ask` (`for`, `body`, `wait_s`), `bus_recv` (`kind`, `force`, `from`, `reply_to`), `bus_done` (`phase`), `bus_status` (`silent_after_min`), `bus_channels`, `bus_register_wake`, `bus_wake`, `bus_verify_refs`, `bus_think`, `bus_stream`. Each call waits at most `timeout_s`/`wait_s` (default 25 s) to stay under client tool timeouts; loop to wait longer. Warnings (an unreachable recipient, a second session under your name) come back as extra text after the result.
 
 Claude Code:
 
@@ -177,11 +274,15 @@ python3 crew.py down                    # if you closed the window the hard way
 python3 -m unittest discover -s tests
 ```
 
-Covers send/recv/de-dupe/DONE, concurrent id claiming, cursor independence, the secret tripwire, wake-on-message (once per message, cooldown, heartbeat suppression, forced wake, done clears, command tripwires), liveness and the single-reader lock (refusal, takeover, stale holder, against a real `watch` subprocess), refs and `verify-refs`, kinds and phases, human participants and notify hooks, `spawn` (codex id capture, claude id injection, flag carry-over, own session, no-id and secret refusals), `.agent-bus.toml` precedence, quiet output, the CLI, and the MCP stdio handshake. Fake harnesses only; no live model needed.
+Covers ask and `reply_to` (replies, chatter that must not end a wait, one wake, a re-wake after idle, exit codes), `--from` waits that skip nothing, reachability, `awaiting`, fork-id capture, the identity lease, `python3 -I` imports, the resume/Desktop/T3 wake builders and the launchd plist (`tests/test_conversation.py`); send/recv/de-dupe/DONE, concurrent id claiming, cursor independence, the secret tripwire, wake-on-message (once per message, cooldown, heartbeat suppression, forced wake, done clears, command tripwires), liveness and the single-reader lock (refusal, takeover, stale holder, against a real `watch` subprocess), refs and `verify-refs`, kinds and phases, human participants and notify hooks, `spawn` (codex id capture, claude id injection, flag carry-over, own session, no-id and secret refusals, `--live` hooks as valid settings JSON / TOML that survive resume), `.agent-bus.toml` precedence, quiet output, the CLI, and the MCP stdio handshake. The live lane (`tests/test_stream.py`): think/stream cursors and peeks, half-written lines, the Claude transcript / Codex rollout / `codex exec --json` / text adapters, incremental sync with tail-only first sight, redaction and clipping, session-file lookup, tap (one per agent, stops with its `--pid`, drains last), and the hook (no-op off-bus, mirrors its transcript, shows peers without acking, rate limit, Stop, never fails the turn). Fake harnesses only; no live model needed.
 
 ## Live proof
 
 v0 acceptance (two different harnesses, one standing instruction each, no human paste after kickoff, ≥2 round trips, shared DONE/PASS file): evidence in [`docs/proof-v0.md`](docs/proof-v0.md) — Claude Code (Fable 5) ↔ Codex CLI over channel `v0-proof`.
+
+Live lane (two harnesses working at once, each hearing the other mid-turn through its hook): evidence in [`docs/proof-live.md`](docs/proof-live.md). In it, Claude Code (Opus 5.5) and Codex CLI (GPT-6.1 Sol) fix a coupled two-file module. Codex adopted Claude's in-progress plan from hook-delivered context before it ever polled the bus.
+
+Three-way conversation: an operator asks a Codex CLI peer and a Claude Code peer two questions each. `ask` wakes both for the first question, both answer the follow-up while still waiting, and every answer is threaded with `reply_to`. A Codex Desktop thread is also started from the bus: [`docs/proof-three-way.md`](docs/proof-three-way.md).
 
 ## References, not destinations
 

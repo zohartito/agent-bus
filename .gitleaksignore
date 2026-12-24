@@ -1,0 +1,3 @@
+# False positives already in history (fake test data, never a real secret).
+# A fake PEM block in a stream.py redaction test; the test now builds its markers at runtime.
+81500dc8e0362b9d4e42bf6efe69cd9795a8d8e3:tests/test_stream.py:private-key:273
